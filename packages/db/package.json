@@ -19,6 +19,7 @@
     "studio": "prisma studio",
     "seed": "tsx prisma/seed.ts",
     "import": "tsx prisma/import-catalogs.ts",
+    "link:manufacturers": "tsx prisma/link-led-manufacturers.ts",
     "validate": "prisma validate",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src"
