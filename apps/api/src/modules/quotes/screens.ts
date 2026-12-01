@@ -39,6 +39,7 @@ import { AppError, notFound } from '../../errors.js';
 import { recordAudit } from '../../services/audit.js';
 import { loadPricingConfig, loadPricingContext } from '../../lib/pricing-config.js';
 import { getQuote, recomputeQuote } from './service.js';
+import { gobOptionProtects } from './gob.js';
 
 const dec = (v: { toString(): string } | null | undefined): string => (v ? v.toString() : '0');
 
@@ -744,16 +745,16 @@ const computeLedScreenPricing = async (
       // Workbook row 258: GOB rate × (1 + sparesPct) — equivalent to spares on supply+GOB.
       // GOB line (metalwork markup) is pushed after spares to keep the order: supply → spares → GOB.
       let gobCostAud = round(0);
-      if (input.gobId && !gobIncluded) {
-        const gobRow = await prisma.gobOption.findUnique({ where: { id: BigInt(input.gobId) } });
-        if (gobRow && Number(gobRow.price) > 0) {
-          gobCostAud = round(Number(gobRow.price) * spec.areaSqm.toNumber());
-        }
+      const gobRow = input.gobId ? await prisma.gobOption.findUnique({ where: { id: BigInt(input.gobId) } }) : null;
+      if (gobRow && !gobIncluded && Number(gobRow.price) > 0) {
+        gobCostAud = round(Number(gobRow.price) * spec.areaSqm.toNumber());
       }
 
       // Fix A — spares rate: 15% when no GOB, 10% (config.addOns.sparesPct) when GOB present.
       // Base includes gobCostAud so the workbook's row-258 grossing is preserved without changing the GOB line.
-      const sparesRate = input.gobId || gobIncluded ? config.addOns.sparesPct : noGobSparesPct;
+      // "GOB present" = the product includes GOB, or a GOB option OTHER than "No GOB" is chosen (gob.ts).
+      const gobPresent = gobIncluded || gobOptionProtects(gobRow);
+      const sparesRate = gobPresent ? config.addOns.sparesPct : noGobSparesPct;
       const spares = sparesCost(supply.costAud.plus(gobCostAud), config, sparesRate);
       lines.push({
         label: 'Spares',

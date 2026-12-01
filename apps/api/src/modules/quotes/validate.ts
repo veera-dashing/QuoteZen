@@ -13,6 +13,7 @@ import { loadRatios } from './outputs.js';
 import { evaluateAnomalies, type AnomalyFinding } from './anomaly.js';
 import { evaluateCommercialAdvisories } from './advisories.js';
 import { evaluateEngineAlerts } from './engine-alerts.js';
+import { gobOptionProtects } from './gob.js';
 import type { QuoteWithChildren } from './repository.js';
 
 /**
@@ -90,7 +91,8 @@ const ledScreenToInput = (
   return {
     pixelPitchMm: pitch,
     // A product whose price already includes GOB satisfies the fine-pitch GOB requirement on its own.
-    gobSelected: screen.gobId != null || screen.ledProduct?.gobIncluded === true,
+    // GOB counts only when the product includes it, or a GOB option other than "No GOB" is chosen (gob.ts).
+    gobSelected: screen.ledProduct?.gobIncluded === true || gobOptionProtects(screen.gob),
     totalPixels: screen.totalPixels != null ? Number(screen.totalPixels) : null,
     controllerSelected,
     controllerMaxPixels,
