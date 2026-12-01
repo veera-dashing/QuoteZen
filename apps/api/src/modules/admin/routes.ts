@@ -16,6 +16,26 @@ const hasDeprecated = (def: TableDef): boolean => def.fields.some((field) => fie
 const isForeignKeyError = (err: unknown): boolean =>
   typeof err === 'object' && err !== null && (err as { code?: string }).code === 'P2003';
 
+/**
+ * LED products: fill `manufacturerId` from the `vendor` name (case-insensitive) when it isn't given.
+ * The manufacturer link drives option ranking (manufacturer priority), manufacturer search and the
+ * manufacturer-specific freight rules, but admins (and CSV imports) usually only type the vendor —
+ * products saved that way were left unlinked. The same rule as the seed's U0 backfill. An explicit
+ * manufacturerId always wins; an unknown vendor leaves the row as it is. Mutates `data`.
+ */
+export const linkManufacturerByVendor = async (
+  db: Pick<typeof prisma, 'manufacturer'>,
+  def: TableDef,
+  data: Record<string, unknown>,
+): Promise<void> => {
+  if (def.resource !== 'led-products') return;
+  if (data.manufacturerId !== undefined && data.manufacturerId !== null) return;
+  const vendor = typeof data.vendor === 'string' ? data.vendor.trim() : '';
+  if (!vendor) return;
+  const m = await db.manufacturer.findFirst({ where: { name: { equals: vendor, mode: 'insensitive' } } });
+  if (m) data.manufacturerId = m.id;
+};
+
 /** Zod validator for one field. */
 export const fieldSchema = (field: FieldDef): z.ZodTypeAny => {
   switch (field.type) {
@@ -114,6 +134,7 @@ export const adminRoutes = async (app: FastifyInstance): Promise<void> => {
     if (def.readonly) throw new AppError('forbidden', `${def.label} is read-only`);
     const { createSchema } = buildSchemas(def);
     const data = parse(createSchema, request.body) as Record<string, unknown>;
+    await linkManufacturerByVendor(prisma, def, data);
     // U0: a new client without an explicit discount inherits the system default
     // (`default_client_discount_pct`). Resolution order at use-time is system → client → quote.
     if (def.resource === 'clients' && (data.discountPct === undefined || data.discountPct === null)) {
@@ -145,7 +166,8 @@ export const adminRoutes = async (app: FastifyInstance): Promise<void> => {
     if (def.readonly) throw new AppError('forbidden', `${def.label} is read-only`);
     const { id } = parse(idParam, request.params);
     const { updateSchema } = buildSchemas(def);
-    const data = parse(updateSchema, request.body);
+    const data = parse(updateSchema, request.body) as Record<string, unknown>;
+    await linkManufacturerByVendor(prisma, def, data);
     const fieldNames = def.fields.map((fld) => fld.name);
     try {
       return await prisma.$transaction(async (tx) => {

@@ -20,7 +20,7 @@ import { prisma } from '@quotezen/db';
 import { AppError, notFound } from '../../errors.js';
 import { recordAdminAudit } from '../../services/audit.js';
 import { TABLE_BY_RESOURCE, type TableDef } from './registry.js';
-import { buildSchemas, delegate } from './routes.js';
+import { buildSchemas, delegate, linkManufacturerByVendor } from './routes.js';
 
 /** A row error in the validation report (1-based row index as seen in the file/payload). */
 export interface RowError {
@@ -234,6 +234,7 @@ export const importExportRoutes = async (app: FastifyInstance): Promise<void> =>
           update: (a: unknown) => Promise<unknown>;
         };
         for (const row of prepared) {
+          await linkManufacturerByVendor(tx, def, row.data);
           if (row.id !== null) {
             await txDelegate.update({ where: { id: row.id }, data: row.data });
             updated += 1;
