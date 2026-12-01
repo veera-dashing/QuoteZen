@@ -509,17 +509,22 @@ export const computeMargin = (
   const ovMap = overrides ?? new Map<string, OverrideRow>();
   const costs: Array<string> = [];
   const sells: Array<string> = [];
+  // A LED screen's cost-breakdown lines are PER UNIT (one screen), like its sells — so both scale by
+  // the screen qty. (Cost used to be summed per unit while sell was × qty, overstating the margin of
+  // any screen with qty > 1 and letting it slip past the margin approval gates.)
+  const ledScreenCost = (s: QuoteWithChildren['ledScreens'][number]): string =>
+    round(sum(s.costBreakdown.filter((l) => l.cost).map((l) => l.cost!.toString())).times(s.qty)).toString();
   for (const s of quote.ledScreens) {
     const ov = ovMap.get(`led_screen_price:${s.id.toString()}`);
     if (ov) {
       // Pinned sell: override value scaled by screen qty (per-line discounts on this screen ignored).
       sells.push(round(Number(ov.overrideValue.toString()) * s.qty).toString());
-      for (const l of s.costBreakdown) if (l.cost) costs.push(l.cost.toString());
+      costs.push(ledScreenCost(s));
       continue;
     }
     // Per-line-discounted per-unit sell × screen qty (V2). Cost stays the undiscounted cost-sum.
     sells.push(round(ledScreenDiscountedSell(ovMap, s).times(s.qty)).toString());
-    for (const l of s.costBreakdown) if (l.cost) costs.push(l.cost.toString());
+    costs.push(ledScreenCost(s));
   }
   for (const s of quote.lcdScreens) {
     // Per-line-discounted extended sell (V2). Cost stays undiscounted.
