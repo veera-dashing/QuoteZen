@@ -24,6 +24,7 @@ import {
 } from '@quotezen/shared';
 import { parse } from '../../lib/validate.js';
 import type { UserRole } from '@quotezen/shared';
+import { LCD_DISPLAY_TYPES } from '@quotezen/calc';
 import {
   archiveQuote,
   assertOwnership,
@@ -110,6 +111,9 @@ const configureSchema = z.object({
 const lcdOptionsSchema = z.object({
   targetSizeIn: z.coerce.number().positive().optional(),
   category: z.string().min(1).optional(),
+  displayType: z.enum(LCD_DISPLAY_TYPES).optional(),
+  sunExposure: z.string().max(20).optional(),
+  preferredBrand: z.string().max(40).optional(),
 });
 
 const idParam = z.object({ id: z.coerce.bigint() });

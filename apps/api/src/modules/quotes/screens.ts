@@ -24,12 +24,16 @@ import {
   receiverCardCost,
   selectController,
   controllerPortsNeeded,
+  lcdBrandOf,
+  lcdSizeOf,
+  lcdTierEligible,
   selectLcdTiers,
   selectTiers,
   sparesCost,
   type ConfigOption,
   type ConfigProduct,
   type LcdCandidate,
+  type LcdDisplayType,
   type PricedLine,
   type TreeConstraints,
 } from '@quotezen/calc';
@@ -527,12 +531,6 @@ export const optionsForQuote = async (
  * and runs the pure {@link selectLcdTiers} — no DB writes, deterministic. Cost + margin are masked
  * (null) for non-admin callers (BR-081), mirroring {@link optionsForQuote}'s `showCost` gating.
  */
-/** display_catalog categories that are actual displays/screens (mirrors the web LcdStep display picker). */
-const LCD_DISPLAY_CATEGORY_MATCH = [
-  'indoor', 'outdoor', 'screen', 'video wall', 'touch', 'stretch', 'smartv', 'videri',
-  'projector', 'redback', 'high bright', 'all in one', 'commercial', 'malaysia',
-];
-
 export interface LcdTierOption {
   tier: 'value' | 'recommended' | 'premium';
   label: string;
@@ -551,7 +549,16 @@ export interface LcdTierOption {
 
 export const lcdOptionsForQuote = async (
   quoteId: bigint,
-  input: { targetSizeIn?: number | null; category?: string | null },
+  input: {
+    targetSizeIn?: number | null;
+    /** Legacy: a display_catalog category substring; when set it replaces the type/sun rules. */
+    category?: string | null;
+    displayType?: LcdDisplayType | null;
+    /** The screen's sun exposure (None / Indirect / Direct) — picks indoor vs high-bright vs outdoor. */
+    sunExposure?: string | null;
+    /** The screen's brand preference (Samsung / Philips / Hisense / LG / Other). */
+    preferredBrand?: string | null;
+  },
   showCost: boolean,
 ): Promise<{ options: LcdTierOption[]; reasons: string[]; distinctProducts: number; commercialHints: CommercialHints }> => {
   // AA6a — surface the client's typical-selection note + the quote's price sensitivity for tier labelling.
@@ -562,35 +569,53 @@ export const lcdOptionsForQuote = async (
     orderBy: { id: 'asc' },
   });
   const wanted = input.category?.toLowerCase().trim();
-  const candidates: LcdCandidate[] = rows
-    .filter((r) => {
-      const c = (r.category ?? '').toLowerCase();
-      if (wanted) return c.includes(wanted);
-      return LCD_DISPLAY_CATEGORY_MATCH.some((m) => c.includes(m));
-    })
+  const reasons: string[] = [];
+  const eligible: LcdCandidate[] = rows
+    .filter((r) =>
+      wanted
+        ? (r.category ?? '').toLowerCase().includes(wanted)
+        : lcdTierEligible(r.category, r.model, { displayType: input.displayType, sunExposure: input.sunExposure }),
+    )
     .map((r) => ({
       id: r.id.toString(),
       model: r.model,
-      brand: r.brand,
-      sizeIn: r.sizeInch != null ? Number(r.sizeInch) : null,
+      // display_catalog.brand / size_inch are often empty — fall back to the model name.
+      brand: lcdBrandOf(r.brand, r.model),
+      sizeIn: lcdSizeOf(r.sizeInch != null ? Number(r.sizeInch) : null, r.model),
       costAud: Number(r.totalCost ?? r.usd ?? 0),
       sellAud: Number(r.sell ?? 0),
       category: r.category ?? null,
     }))
-    // Need a real sell price to place a tier on price.
-    .filter((c) => c.sellAud > 0);
+    // A tier must be a real screen with a size and a sell price (drops mounts, licences, lenses…).
+    .filter((c) => c.sellAud > 0 && c.sizeIn != null);
 
-  const reasons: string[] = [];
+  // Brand preference: only that brand ("Other" = anything but the big four); fall back to all brands.
+  const BIG_FOUR = ['samsung', 'philips', 'hisense', 'lg'];
+  const pref = input.preferredBrand?.trim().toLowerCase();
+  let candidates = eligible;
+  if (pref) {
+    const byBrand = eligible.filter((c) => {
+      const b = (c.brand ?? '').toLowerCase();
+      return pref === 'other' ? !BIG_FOUR.includes(b) : b === pref;
+    });
+    if (byBrand.length > 0) candidates = byBrand;
+    else if (eligible.length > 0) reasons.push(`No ${input.preferredBrand} displays match — showing all brands.`);
+  }
+
   if (candidates.length === 0) {
     reasons.push(
       wanted
         ? `No active displays in category matching "${input.category}" with a sell price.`
-        : 'No active display/screen products with a sell price in the catalogue.',
+        : 'No active displays of this type / sun exposure with a size and a sell price in the catalogue.',
     );
     return { options: [], reasons, distinctProducts: 0, commercialHints };
   }
+  if (input.targetSizeIn == null) reasons.push('Enter a target size to compare screens of the same size.');
 
-  const selection = selectLcdTiers(candidates, { targetSizeIn: input.targetSizeIn ?? null });
+  const selection = selectLcdTiers(candidates, {
+    targetSizeIn: input.targetSizeIn ?? null,
+    preferredBrand: input.preferredBrand && input.preferredBrand.toLowerCase() !== 'other' ? input.preferredBrand : null,
+  });
   const options: LcdTierOption[] = selection.picks.map((pick) => {
     const c = pick.candidate;
     const margin = c.sellAud > 0 ? (c.sellAud - c.costAud) / c.sellAud : 0;
@@ -608,9 +633,10 @@ export const lcdOptionsForQuote = async (
     };
   });
 
-  if (selection.distinctProducts < 3) {
-    reasons.push(`Only ${selection.distinctProducts} distinct product(s) available — some tiers reuse the same display.`);
-  }
+  const has = (t: LcdTierOption['tier']) => options.some((o) => o.tier === t);
+  if (options.length === 1) reasons.push('No cheaper or dearer alternative to the recommended display at this size.');
+  else if (!has('value')) reasons.push('Nothing cheaper than the recommended display at this size.');
+  else if (!has('premium')) reasons.push('Nothing dearer than the recommended display at this size.');
   return { options, reasons, distinctProducts: selection.distinctProducts, commercialHints };
 };
 

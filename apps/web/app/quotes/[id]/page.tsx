@@ -3439,6 +3439,18 @@ interface LcdSectionDef {
   catMatch: string[];
   allowManual?: boolean;
 }
+/** The big-four display brands of the "Brand preference" picker ("Other" = anything else). */
+const BIG_FOUR_BRANDS = ['samsung', 'philips', 'hisense', 'lg'];
+/**
+ * A display row's brand: the catalogue brand when filled, else the first word of the model
+ * ("Philips 55BDL3650Q" → Philips). display_catalog.brand is empty in the live data, so without this
+ * the brand-preference filter let every display through. Mirrors lcdBrandOf in @quotezen/calc.
+ */
+const displayBrandOf = (r: Opt): string | null => {
+  if (r.brand && r.brand.trim()) return r.brand.trim();
+  const first = (r.model ?? '').trim().split(/\s+/)[0] ?? '';
+  return first && !/\d/.test(first) ? first : null;
+};
 const LCD_SECTIONS: LcdSectionDef[] = [
   { key: 'display', title: 'Display', itemType: 'display', catMatch: ['indoor', 'outdoor', 'screen', 'video wall', 'touch', 'stretch', 'smartv', 'videri', 'projector', 'redback', 'high bright', 'all in one'] },
   { key: 'mediaplayer', title: 'Mediaplayer & Peripherals', itemType: 'mediaplayer', catMatch: ['mediaplayer', 'peripheral', 'networking', 'chromecast', 'nexmosphere'] },
@@ -3547,6 +3559,7 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   // AA6a — commercial recommendation hints for the LCD tier cards.
   const [lcdCommercialHints, setLcdCommercialHints] = useState<CommercialHints | null>(null);
   const [targetSizeIn, setTargetSizeIn] = useState('');
+  const [lcdDisplayType, setLcdDisplayType] = useState('standard');
 
   // Default line for a NEW screen: the standard SeenCMP media player (see defaultLcdMediaplayer).
   const lcdDefaultLines = (rows: readonly Opt[]): LcdLine[] => {
@@ -3585,8 +3598,9 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       if (!def.catMatch.some((m) => c.includes(m))) return false;
       // Intake form v2 — filter display rows by preferredBrand when set (only applies to the display section).
       if (preferredBrand && def.itemType === 'display') {
-        const brand = (r.brand ?? '').toLowerCase();
-        if (brand && brand !== preferredBrand.toLowerCase()) return false;
+        const brand = (displayBrandOf(r) ?? '').toLowerCase();
+        const pref = preferredBrand.toLowerCase();
+        if (pref === 'other' ? BIG_FOUR_BRANDS.includes(brand) : brand !== pref) return false;
       }
       return true;
     });
@@ -3611,6 +3625,10 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     try {
       const body: Record<string, unknown> = {};
       if (targetSizeIn.trim() !== '') body.targetSizeIn = Number(targetSizeIn);
+      // Like-for-like: the screen's display type, sun exposure and brand preference narrow the options.
+      body.displayType = lcdDisplayType;
+      if (sunExposure) body.sunExposure = sunExposure;
+      if (preferredBrand) body.preferredBrand = preferredBrand;
       const res = await api<{ options: LcdTierOption[]; reasons: string[]; distinctProducts: number; commercialHints?: CommercialHints }>(
         `/quotes/${quote.id}/lcd-options`,
         { method: 'POST', body: JSON.stringify(body) },
@@ -3691,7 +3709,8 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   );
   // AA3a — brand of the chosen display line, shown read-only in the site-requirements block.
   const chosenDisplayId = lines.find((l) => l.itemType === 'display' && l.displayId)?.displayId;
-  const chosenDisplayBrand = chosenDisplayId ? (catalog.find((x) => x.id === chosenDisplayId)?.brand ?? null) : null;
+  const chosenDisplayRow = chosenDisplayId ? catalog.find((x) => x.id === chosenDisplayId) : undefined;
+  const chosenDisplayBrand = chosenDisplayRow ? displayBrandOf(chosenDisplayRow) : null;
   // Mirrors LedAddForm: an unsaved display selection is losable work on a type switch.
   useEffect(() => {
     onDirtyChange?.(!!chosenDisplayId && !editScreen);
@@ -3896,6 +3915,18 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           <div style={{ maxWidth: 180 }}>
             <label>Target size (in)</label>
             <input type="number" min={0} value={targetSizeIn} onChange={(e) => setTargetSizeIn(e.target.value)} placeholder="optional" />
+          </div>
+          <div style={{ maxWidth: 200 }}>
+            <label title="Options are compared within one kind of display. Standard follows the sun exposure above (indoor / high-bright / outdoor).">Display type</label>
+            <SearchSelect value={lcdDisplayType} onChange={(v) => setLcdDisplayType(v || 'standard')}
+              options={[
+                { value: 'standard', label: 'Standard' },
+                { value: 'touch', label: 'Touch' },
+                { value: 'video wall', label: 'Video wall' },
+                { value: 'stretch', label: 'Stretch' },
+                { value: 'all in one', label: 'All in one' },
+                { value: 'videri', label: 'Videri' },
+              ]} />
           </div>
           <button type="button" onClick={loadLcdTiers} disabled={busy}>Compare options (Good/Better/Best)</button>
           {lcdTiers && <button type="button" className="ghost" onClick={() => { setLcdTiers(null); setLcdTierReasons([]); }}>Hide comparison</button>}
