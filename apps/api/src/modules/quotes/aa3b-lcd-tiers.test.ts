@@ -131,4 +131,41 @@ describe('AA3b — LCD Good/Better/Best options', () => {
     const b = await lcdOptions(quoteId, adminToken, { targetSizeIn: 55 });
     expect(a.options.map((o) => o.displayId)).toEqual(b.options.map((o) => o.displayId));
   });
+
+  // The bug: value / premium were the cheapest / dearest item in the WHOLE catalogue whatever the
+  // size (a $30 Videri mount, a $27,850 Epson projector) and brand preference / sun were ignored.
+  it('a target size gives like-for-like screens: same size, value ≤ recommended ≤ premium, no projectors / mounts', async () => {
+    const resp = await lcdOptions(quoteId, adminToken, { targetSizeIn: 55 });
+    expect(resp.options.length).toBeGreaterThan(0);
+    const sizes = new Set(resp.options.map((o) => o.sizeIn));
+    expect(sizes.size).toBe(1); // all the nearest size
+    for (const o of resp.options) {
+      expect(o.sizeIn).not.toBeNull();
+      expect(o.model).not.toMatch(/projector|mount|licen[cs]e|lens/i);
+    }
+    const sell = (t: string) => resp.options.find((o) => o.tier === t)?.sellAud;
+    const rec = Number(sell('recommended'));
+    if (sell('value') != null) expect(Number(sell('value'))).toBeLessThan(rec);
+    if (sell('premium') != null) expect(Number(sell('premium'))).toBeGreaterThan(rec);
+  });
+
+  it('brand preference: every option is that brand when the catalogue has it', async () => {
+    const resp = await lcdOptions(quoteId, adminToken, { targetSizeIn: 55, preferredBrand: 'Samsung' });
+    expect(resp.options.length).toBeGreaterThan(0);
+    for (const o of resp.options) expect(o.brand).toBe('Samsung');
+  });
+
+  it('direct sun → only high-bright / outdoor displays; no sun → no outdoor displays', async () => {
+    const ids = async (body: Record<string, unknown>) => (await lcdOptions(quoteId, adminToken, body)).options.map((o) => BigInt(o.displayId));
+    const cats = async (body: Record<string, unknown>) =>
+      (await prisma.displayCatalog.findMany({ where: { id: { in: await ids(body) } }, select: { category: true } })).map((r) =>
+        (r.category ?? '').toLowerCase(),
+      );
+    const direct = await cats({ targetSizeIn: 55, sunExposure: 'Direct' });
+    expect(direct.length).toBeGreaterThan(0);
+    for (const c of direct) expect(c).toContain('high bright');
+    const none = await cats({ targetSizeIn: 55, sunExposure: 'None' });
+    for (const c of none) expect(c).not.toMatch(/high bright|outdoor|projector|touch|video wall/);
+  });
 });
+
