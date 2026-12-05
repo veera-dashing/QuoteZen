@@ -3,11 +3,37 @@ import type { FastifyInstance } from 'fastify';
 import { prisma } from '@quotezen/db';
 import { buildApp } from '../../app.js';
 import { loadConfig } from '../../config.js';
+import { ledMetalworkSummary } from './outputs.js';
+import type { QuoteWithChildren } from './repository.js';
 
 /**
  * Feedback 01/12 — Phase 1 API changes:
- *  #45 each priced screen section carries its own margin (admin only, cost-derived).
+ *  #45 each priced screen section carries its own margin (admin only, cost-derived);
+ *  #59 the quote PDF lists an LED screen's metalwork (frame / back cover / trim + frame note).
  */
+
+type LedScreen = QuoteWithChildren['ledScreens'][number];
+const screenWith = (lines: Array<{ lineLabel: string; category: string; sell: number }>, frameNote: string | null = null) =>
+  ({ costBreakdown: lines.map((l) => ({ ...l, sell: String(l.sell) })), frameNote }) as unknown as LedScreen;
+
+describe('#59 ledMetalworkSummary (pure)', () => {
+  it('lists the priced frame / back cover / trim lines and the frame note', () => {
+    const s = screenWith(
+      [
+        { lineLabel: 'Frame — Box frame', category: 'frame_trim', sell: 500 },
+        { lineLabel: 'Back cover', category: 'frame_trim', sell: 120 },
+        { lineLabel: 'Trim (none)', category: 'frame_trim', sell: 0 },
+        { lineLabel: 'GOB — LEDful GOB', category: 'frame_trim', sell: 900 },
+        { lineLabel: 'LED supply', category: 'supply', sell: 20000 },
+      ],
+      'Powder-coat black',
+    );
+    expect(ledMetalworkSummary(s)).toBe('Frame — Box frame, Back cover; Powder-coat black');
+  });
+  it('is null when the screen has no metalwork', () => {
+    expect(ledMetalworkSummary(screenWith([{ lineLabel: 'Frame (none)', category: 'frame_trim', sell: 0 }]))).toBeNull();
+  });
+});
 
 const JOB_PREFIX = `TESTFB1-${process.pid}-`;
 let app: FastifyInstance;

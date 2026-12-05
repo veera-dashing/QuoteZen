@@ -127,6 +127,23 @@ export const buildDescriptions = (
 
 type LcdScreen = QuoteWithChildren['lcdScreens'][number];
 
+/**
+ * Feedback #59 — the metalwork on an LED screen, for the quote PDF: the PRICED frame / back cover /
+ * trim lines of its cost breakdown (the `frame_trim` bucket, minus GOB, which is coating not
+ * metalwork, and minus the $0 "(none)" rows), plus the free-text frame / housing note.
+ * e.g. "Frame — Aluminium box frame, Back cover, Trim — Black powder-coat; client to supply wall fixing".
+ * Null when the screen has no metalwork.
+ */
+export const ledMetalworkSummary = (s: QuoteWithChildren['ledScreens'][number]): string | null => {
+  const parts = s.costBreakdown
+    .filter((l) => l.category === 'frame_trim' && !/^GOB/i.test(l.lineLabel) && Number(l.sell ?? 0) > 0)
+    .map((l) => l.lineLabel);
+  const note = s.frameNote?.trim();
+  const items = parts.join(', ');
+  if (!items && !note) return null;
+  return [items, note].filter(Boolean).join('; ');
+};
+
 /** Item description or its catalog model, for LCD narrative building. */
 const lcdItemLabel = (i: LcdScreen['items'][number]): string =>
   (i.description ?? i.display?.model ?? '').trim();
