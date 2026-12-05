@@ -908,12 +908,8 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
         <label>Client must-haves</label>
         <textarea rows={2} value={clientMustHaves} onChange={(e) => { setClientMustHaves(e.target.value); setDirty(true); }} placeholder="Assumed-but-not-separately-quoted requirements (folded into the register)." />
       </div>
-      <div style={{ marginTop: 8 }}>
-        <label style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text)', cursor: 'pointer' }}>
-          <input type="checkbox" checked={needsSolutionsEngineer} onChange={(e) => { setNeedsSolutionsEngineer(e.target.checked); setDirty(true); }} style={{ width: 'auto' }} />
-          Needs solutions engineer
-        </label>
-      </div>
+      {/* Feedback #12 — "Needs solutions engineer" is hidden: Seen decides that from the quote check.
+          The stored value is still sent back unchanged on save, so existing quotes keep it. */}
 
       {viewers.length > 0 && (
         <div style={{ marginTop: 12 }}>
