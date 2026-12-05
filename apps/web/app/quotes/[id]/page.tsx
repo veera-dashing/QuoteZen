@@ -2476,8 +2476,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                           value={intake.canSetBack || 'No'}
                           onChange={(v) => setIntake((p) => ({ ...p, canSetBack: v as any }))}
                           options={[
-                            { value: 'No', label: 'No (&lt;500mm, tight window cavity)' },
-                            { value: 'Yes', label: 'Yes (&gt;500mm, accessible)' },
+                            { value: 'No', label: 'No (<500mm, tight window cavity)' },
+                            { value: 'Yes', label: 'Yes (>500mm, accessible)' },
                           ]}
                         />
                       </div>
