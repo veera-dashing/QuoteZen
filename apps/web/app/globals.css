@@ -210,6 +210,43 @@ td.actions { text-align: right; }
 }
 .summary-tab:hover { filter: brightness(1.08); }
 
+/* Feedback #29 / #24 / #57 — the quote wizard's sticky bar: steps, section, Back / Next, current screen. */
+.wizard-bar {
+  position: sticky;
+  z-index: 9;
+  background: var(--bg);
+  margin: 0 -4px 18px;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--border);
+}
+.wizard-bar-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.wizard-bar .step { font: inherit; font-size: 13px; }
+.wizard-section { color: var(--muted); font-size: 13px; font-weight: 600; white-space: nowrap; }
+.wizard-bar-nav { display: flex; gap: 8px; margin-left: auto; }
+.wizard-bar-nav button { padding: 6px 12px; }
+#wizard-bar-slot:empty { display: none; }
+#wizard-bar-slot { margin-top: 8px; }
+.screen-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; }
+.screen-bar select { width: auto; max-width: 320px; padding: 5px 8px; }
+.screen-bar button { padding: 5px 10px; }
+.unsaved-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  z-index: 44;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--surface);
+  border: 2px solid var(--warn, #f59e0b);
+  border-radius: 999px;
+  box-shadow: 0 4px 18px var(--shadow);
+  font-size: 13px;
+  max-width: calc(100vw - 180px);
+}
+
 /* Feedback #36 — floating "go to top" button (components/GoToTop.tsx). */
 .go-to-top {
   position: fixed;

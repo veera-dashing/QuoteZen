@@ -2,11 +2,13 @@
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactElement } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
+import { createPortal } from 'react-dom';
 import { api, ApiError, downloadFile, getRole, uploadFile } from '@/lib/api';
 import SearchSelect from '@/components/SearchSelect';
 import RecordForm from '@/components/RecordForm';
 import type { Row, TableDef } from '@/lib/types';
 import type { LedIntakeInput } from '@quotezen/shared';
+import { UnsavedGuardProvider, useFormDirty, useUnsavedGuard } from '@/components/UnsavedGuard';
 
 interface Opt { id: string; name?: string; model?: string; sell?: string | null; totalCost?: string | null; usd?: string | null; category?: string; code?: string; brand?: string | null; years?: number; rate?: string | number | null; isCob?: boolean; gobIncluded?: boolean | null }
 
@@ -151,7 +153,42 @@ interface QuoteDoc { id: string; originalName: string; mimeType: string; sizeByt
 
 const STEPS = ['Details', 'Select Screens', 'Licences', 'Review'] as const;
 
+// Feedback #41 / #58 — the whole wizard shares one unsaved-changes guard (see components/UnsavedGuard).
 export default function QuoteWizard() {
+  return (
+    <UnsavedGuardProvider>
+      <QuoteWizardInner />
+    </UnsavedGuardProvider>
+  );
+}
+
+/**
+ * Feedback #24 — which section of the page the user is in: the last `[data-section]` heading that has
+ * scrolled up under the sticky wizard bar. Shown in the bar ("› Components").
+ */
+function useCurrentSection(offsetPx: number, deps: unknown[]): string | null {
+  const [section, setSection] = useState<string | null>(null);
+  useEffect(() => {
+    const pick = () => {
+      let current: string | null = null;
+      document.querySelectorAll<HTMLElement>('[data-section]').forEach((el) => {
+        if (el.offsetParent !== null && el.getBoundingClientRect().top <= offsetPx) current = el.dataset.section ?? null;
+      });
+      setSection(current);
+    };
+    pick();
+    window.addEventListener('scroll', pick, { passive: true });
+    window.addEventListener('resize', pick);
+    return () => {
+      window.removeEventListener('scroll', pick);
+      window.removeEventListener('resize', pick);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [offsetPx, ...deps]);
+  return section;
+}
+
+function QuoteWizardInner() {
   const { id } = useParams<{ id: string }>();
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -188,6 +225,41 @@ export default function QuoteWizard() {
     if (typeof window !== 'undefined') window.scrollTo({ top: 0 });
   }, [step]);
 
+  // Feedback #41 — every step change goes through the unsaved-changes guard.
+  const unsaved = useUnsavedGuard();
+  const goStep = (n: number) => unsaved.guard(() => setStep(n));
+  const leaveQuote = () => unsaved.guard(() => router.push('/quotes'));
+
+  // Feedback #29 / #24 — the step bar sticks under the page header; measure the header so it sits
+  // right below it (its height changes with the window width).
+  const [headerH, setHeaderH] = useState(0);
+  useEffect(() => {
+    const measure = () => setHeaderH(document.querySelector('.qheader')?.getBoundingClientRect().height ?? 0);
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const [barH, setBarH] = useState(0);
+  useEffect(() => {
+    const el = barRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setBarH(el.getBoundingClientRect().height));
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+  const section = useCurrentSection(headerH + barH + 12, [step, quote?.updatedAt]);
+  const screenCount = (quote?.ledScreens.length ?? 0) + (quote?.lcdScreens.length ?? 0);
+  const next = () => {
+    // Step 1 is Select Screens. Configuring a screen without adding it saves nothing, and that is
+    // easy to miss — confirm before moving on.
+    if (step === 1 && screenCount === 0) {
+      unsaved.guard(() => setNoScreensPrompt(true));
+      return;
+    }
+    goStep(step + 1);
+  };
+
   if (error) return <div className="error">{error}</div>;
   if (!isNew && !quote) return <div className="muted">Loading…</div>;
 
@@ -205,21 +277,42 @@ export default function QuoteWizard() {
         )}
       </div>
 
-      <div className="stepper">
-        {STEPS.map((s, i) => {
-          // In create mode only Details is reachable until the draft exists; later steps are disabled.
-          const locked = isNew && i > 0;
-          return (
-            <div
-              key={s}
-              className={`step${i === step ? ' active' : ''}${locked ? ' disabled' : ''}`}
-              style={locked ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
-              onClick={() => { if (!locked) setStep(i); }}
-            >
-              {i + 1}. {s}
+      {/* Feedback #29 / #24 / #57 — a sticky bar: clickable steps, Back / Next at the top, the section
+          of the page you are in, and (Select Screens) the screen being worked on — see #wizard-bar-slot. */}
+      <div ref={barRef} className="wizard-bar" style={{ top: headerH }}>
+        <div className="wizard-bar-row">
+          <div className="stepper" style={{ margin: 0 }}>
+            {STEPS.map((s, i) => {
+              // In create mode only Details is reachable until the draft exists; later steps are disabled.
+              const locked = isNew && i > 0;
+              return (
+                <button
+                  type="button"
+                  key={s}
+                  className={`step${i === step ? ' active' : ''}${locked ? ' disabled' : ''}`}
+                  style={locked ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
+                  disabled={locked}
+                  aria-current={i === step ? 'step' : undefined}
+                  onClick={() => { if (!locked && i !== step) goStep(i); }}
+                >
+                  {i + 1}. {s}
+                </button>
+              );
+            })}
+          </div>
+          {section && <span className="wizard-section" title="The section of the page you are in">› {section}</span>}
+          {!isNew && (
+            <div className="wizard-bar-nav">
+              <button type="button" className="ghost" onClick={() => (step === 0 ? leaveQuote() : goStep(step - 1))}>
+                {step === 0 ? '← Quotes' : '← Back'}
+              </button>
+              {step < STEPS.length - 1 && (
+                <button type="button" className="primary" onClick={next}>Next →</button>
+              )}
             </div>
-          );
-        })}
+          )}
+        </div>
+        <div id="wizard-bar-slot" />
       </div>
 
       {/* In create mode there's no persisted quote yet, so the summary aside isn't shown. */}
@@ -233,7 +326,7 @@ export default function QuoteWizard() {
             {step === 2 && <LicenceStep quote={quote!} onChange={refetch} />}
             {step === 3 && <ReviewStep quote={quote!} onChange={refetch} />}
           </div>
-          {summaryOpen && <QuoteSummary quote={quote!} stepIndex={step} onHide={() => toggleSummary(false)} />}
+          {summaryOpen && <QuoteSummary quote={quote!} stepIndex={step} onHide={() => toggleSummary(false)} stickyTop={headerH + barH + 8} />}
           {/* When hidden, the restore control is a FIXED floating side-tab pinned to the right edge
               (position: fixed → out of flow), so the left panel reclaims the full width and no
               layout row is spent on it. */}
@@ -253,7 +346,7 @@ export default function QuoteWizard() {
       {noScreensPrompt && (
         <NoScreensDialog
           onCancel={() => setNoScreensPrompt(false)}
-          onContinue={() => { setNoScreensPrompt(false); setStep(step + 1); }}
+          onContinue={() => { setNoScreensPrompt(false); goStep(step + 1); }}
         />
       )}
 
@@ -261,27 +354,15 @@ export default function QuoteWizard() {
       <div className="step-actions">
         {/* On the first step there is no previous step to go to, but the button shouldn't be a dead
             end — Back then means "leave this quote", returning to the list. */}
-        <button onClick={() => (step === 0 ? router.push('/quotes') : setStep(step - 1))}>
+        <button onClick={() => (step === 0 ? leaveQuote() : goStep(step - 1))}>
           {step === 0 ? '← Back to quotes' : '← Back'}
         </button>
         {step < STEPS.length - 1 && (
           <>
-            <button className="ghost" onClick={() => setStep(step + 1)}>
+            <button className="ghost" onClick={() => goStep(step + 1)}>
               Skip
             </button>
-            <button
-              className="primary"
-              onClick={() => {
-                // Step 1 is Select Screens. Configuring a screen without pressing "+ Add screen"
-                // saves nothing, and that is easy to miss — confirm before moving on.
-                const screenCount = (quote?.ledScreens.length ?? 0) + (quote?.lcdScreens.length ?? 0);
-                if (step === 1 && screenCount === 0) {
-                  setNoScreensPrompt(true);
-                  return;
-                }
-                setStep(step + 1);
-              }}
-            >
+            <button className="primary" onClick={next}>
               Next →
             </button>
           </>
@@ -316,7 +397,7 @@ function lcdSummaryLabel(s: LcdScreen, i: number): string {
 
 // Persistent, stage-aware right-hand summary of the live quote. Read-only; purely reflects `quote`
 // (+ the current step for emphasis). Shown only in edit mode (a real quote exists).
-function QuoteSummary({ quote, stepIndex, onHide }: { quote: Quote; stepIndex: number; onHide?: () => void }) {
+function QuoteSummary({ quote, stepIndex, onHide, stickyTop }: { quote: Quote; stepIndex: number; onHide?: () => void; stickyTop?: number }) {
   // Discount cap/threshold from the admin-maintained policy (same shape DetailsStep fetches). Fetched
   // once here so the summary can flag over-cap without lifting state through the wizard.
   const [capPct, setCapPct] = useState(12);
@@ -387,7 +468,8 @@ function QuoteSummary({ quote, stepIndex, onHide }: { quote: Quote; stepIndex: n
       style={{
         // Prefer ~300px; may shrink (not grow) so it wraps cleanly and never overflows narrow viewports.
         flex: '1 1 300px', maxWidth: 340, minWidth: 240,
-        position: 'sticky', top: 16, alignSelf: 'flex-start',
+        // Sits below the sticky page header + wizard bar (feedback #29) instead of sliding under them.
+        position: 'sticky', top: stickyTop ?? 16, alignSelf: 'flex-start',
       }}
     >
       <div className="card" style={{ marginBottom: 0 }}>
@@ -638,7 +720,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
   // The shared PATCH path used by both the explicit Save button and the debounced auto-save. Always
   // sends the CURRENT lockVersion (refreshed by onChange after each success) so consecutive auto-saves
   // never trigger a self-inflicted 409 loop. On conflict it raises the banner and auto-save halts.
-  const persist = useCallback(async () => {
+  const persist = useCallback(async (): Promise<boolean> => {
     setBusy(true);
     setErr(null);
     setConflict(false);
@@ -678,7 +760,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
         );
         const created = await api<{ id: string }>('/quotes', { method: 'POST', body: JSON.stringify(createBody) });
         router.replace(`/quotes/${created.id}?step=1`);
-        return; // navigation unmounts this component
+        return true; // navigation unmounts this component
       }
       await api(`/quotes/${quote!.id}`, {
         method: 'PATCH',
@@ -688,10 +770,12 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       await onChange(); // refetch → quote.lockVersion advances, so the next save uses the new token.
       setAutoStatus('saved');
       setSavedAt(new Date().toLocaleTimeString());
+      return true;
     } catch (e) {
       setAutoStatus('idle');
       if (e instanceof ApiError && e.code === 'conflict') setConflict(true);
       else setErr(e instanceof Error ? e.message : 'Save failed');
+      return false;
     } finally {
       setBusy(false);
     }
@@ -722,6 +806,30 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
     return () => clearTimeout(t);
   }, [isNew, dirty, conflict, canWrite, jobReference, persist]);
 
+  // Feedback #41 — an edit still waiting for the 1.5s auto-save would be dropped if the user moved to
+  // another step first (the timer dies with this step). Report it to the wizard guard, which offers
+  // "Save and continue" — that saves straight away. (Create mode is not guarded: nothing exists yet,
+  // and "Create & continue" is the only way forward.)
+  const unsavedGuard = useUnsavedGuard();
+  const detailsUnsaved = !isNew && canWrite && dirty && !conflict;
+  useEffect(() => {
+    unsavedGuard.setDirty(detailsUnsaved);
+  }, [detailsUnsaved, unsavedGuard.setDirty]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    unsavedGuard.registerSave(async () => {
+      if (!jobReference) {
+        setErr('A job reference is required before this quote can be saved.');
+        return false;
+      }
+      setDirty(false);
+      return persist();
+    });
+  });
+  useEffect(() => () => {
+    unsavedGuard.setDirty(false);
+    unsavedGuard.registerSave(null);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   // A viewer can't create a quote; guard the create route (the "+ New quote" button is writer-only).
   if (isNew && !canWrite) {
     return <div className="card"><p className="muted">You don't have permission to create a quote.</p></div>;
@@ -736,7 +844,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
           <div><label>Status</label><input value={quote.status} readOnly /></div>
           <div><label>Currency</label><input value={quote.currency?.code ?? ''} readOnly /></div>
         </div>
-        <h4 style={{ margin: '16px 0 4px' }}>Project information</h4>
+        <h4 style={{ margin: '16px 0 4px' }} data-section="Project information">Project information</h4>
         <div className="grid3">
           <div><label>Install start date</label><input value={quote.requestedShippingDate ? quote.requestedShippingDate.slice(0, 10) : ''} readOnly /></div>
           <div><label>Site address</label><input value={quote.siteAddress ?? ''} readOnly /></div>
@@ -747,7 +855,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
           <label>Project notes</label>
           <textarea value={quote.projectNotes ?? ''} readOnly rows={3} style={{ width: '100%', fontFamily: 'inherit', fontSize: 13, padding: 8, boxSizing: 'border-box' }} />
         </div>
-        <h4 style={{ margin: '16px 0 4px' }}>Site context</h4>
+        <h4 style={{ margin: '16px 0 4px' }} data-section="Site context">Site context</h4>
         <div className="grid3">
           <div><label>Account exec</label><input value={quote.accountExec ?? ''} readOnly /></div>
           <div><label>Airside / Landside</label><input value={quote.airsideLandside ?? ''} readOnly /></div>
@@ -767,7 +875,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
   return (
     <div className="card">
       <div className="topbar">
-        <h3 style={{ margin: 0 }}>Quote details</h3>
+        <h3 style={{ margin: 0 }} data-section="Quote details">Quote details</h3>
         <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           {autoStatus === 'saving' && <span className="muted">Saving…</span>}
           {autoStatus === 'saved' && (
@@ -814,7 +922,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
         <div><label>Status</label><input value={quote?.status ?? 'draft'} readOnly /></div>
       </div>
 
-      <h4 style={{ margin: '18px 0 4px' }}>Project information</h4>
+      <h4 style={{ margin: '18px 0 4px' }} data-section="Project information">Project information</h4>
       <p className="muted" style={{ marginTop: 0 }}>Quote-level site &amp; commercial details.</p>
       <div className="grid3">
         <div>
@@ -836,7 +944,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       </div>
 
       {/* AA1 + intake-v2 — site/context intake fields (one-per-quote site details from the intake questionnaire). */}
-      <h4 style={{ margin: '18px 0 4px' }}>Site context</h4>
+      <h4 style={{ margin: '18px 0 4px' }} data-section="Site context">Site context</h4>
       <p className="muted" style={{ marginTop: 0 }}>Intake / site-prep details captured for the install location.</p>
       <div className="grid3">
         <div>
@@ -860,7 +968,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       </div>
 
       {/* AA5 — software/hardware dependency intake fields (Group E). Descriptive; no pricing impact. */}
-      <h4 style={{ margin: '18px 0 4px' }}>Software &amp; dependencies</h4>
+      <h4 style={{ margin: '18px 0 4px' }} data-section="Software & dependencies">Software &amp; dependencies</h4>
       <p className="muted" style={{ marginTop: 0 }}>Media-player supply and store size (informational — feeds the PM handoff).</p>
       <div className="grid3">
         <div>
@@ -884,7 +992,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       </div>
 
       {/* AA6a — commercial intake (Group F). Advisory only; emphasises the matching G/B/B tier + feeds the PM handoff. */}
-      <h4 style={{ margin: '18px 0 4px' }}>Commercial</h4>
+      <h4 style={{ margin: '18px 0 4px' }} data-section="Commercial">Commercial</h4>
       <p className="muted" style={{ marginTop: 0 }}>Price posture, budget, tenure, and client must-haves (advisory — emphasises the matching Good/Better/Best tier and feeds the PM handoff; no pricing effect).</p>
       <div className="grid3">
         <div>
@@ -1575,12 +1683,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   const isEditing = !!editScreen;
   const [products, setProducts] = useState<Opt[]>([]);
   const [productId, setProductId] = useState(editScreen?.ledProductId != null ? String(editScreen.ledProductId) : '');
-  // A picked product that hasn't been added yet is work the user would silently lose on a type
-  // switch — surface it to the parent so it can warn before discarding the form.
-  useEffect(() => {
-    onDirtyChange?.(!!productId && !editScreen);
-    return () => onDirtyChange?.(false);
-  }, [productId, editScreen, onDirtyChange]);
+  // Unsaved-work tracking (a picked-but-not-added product, or any field changed) lives just above
+  // this form's JSX — feedback #41 / #58.
   const [name, setName] = useState(editScreen?.screenName ?? '');
   const [w, setW] = useState(editScreen?.desiredWidthMm != null ? String(editScreen.desiredWidthMm) : '1120');
   const [h, setH] = useState(editScreen?.desiredHeightMm != null ? String(editScreen.desiredHeightMm) : '1920');
@@ -2108,9 +2212,10 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       }
       if (isEditing) {
         // Exit edit mode → parent resets the form back to a clean add flow + refetches.
+        formDirty.reset();
         await onChange();
         onCancelEdit?.();
-        return;
+        return true;
       }
       // The screen is on the quote now, so the local draft has served its purpose.
       clearDraft('led', quote.id);
@@ -2158,9 +2263,12 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       setCaveats([]);
       setPrimaryRecommendationText(null);
       setAccordionOpen(true);
+      formDirty.reset();
       await onChange();
+      return true;
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Failed');
+      return false;
     } finally {
       setBusy(false);
     }
@@ -2222,8 +2330,33 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       ? Math.abs(widthMmNum / heightMmNum - 16 / 9) < 0.05 || Math.abs(heightMmNum / widthMmNum - 16 / 9) < 0.05
       : false;
 
+  // Feedback #41 / #58 — unsaved work on this form: a picked product not yet added, or any field
+  // changed since the user started editing. Reported to the type switch (onDirtyChange) and to the
+  // wizard-wide guard, which also gets this form's save for "Save and continue" / the floating bar.
+  const unsaved = useUnsavedGuard();
+  const formDirty = useFormDirty(collectDraft());
+  const isDirty = (!editScreen && !!productId) || formDirty.dirty;
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    unsaved.setDirty(isDirty);
+  }, [isDirty, onDirtyChange, unsaved.setDirty]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => {
+    onDirtyChange?.(false);
+    unsaved.setDirty(false);
+    unsaved.registerSave(null);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    unsaved.registerSave(async () => {
+      if (!canAddSpecific) {
+        setErr(`Before this screen can be saved: ${missing.join(', ')}.`);
+        return false;
+      }
+      return addScreen();
+    });
+  });
+
   return (
-    <div>
+    <div onPointerDownCapture={formDirty.markInteraction} onKeyDownCapture={formDirty.markInteraction}>
       {/* V4: editing an existing LED screen — banner + Cancel. */}
       {isEditing && (
         <div className="card" style={{ borderColor: 'var(--accent, #4f46e5)', background: 'var(--accent-bg, rgba(79,70,229,0.06))' }}>
@@ -2269,7 +2402,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       ) : (
       <div className="card">
         <div className="list-row" style={{ alignItems: 'center' }}>
-          <h3 style={{ margin: 0 }}>Screen selection</h3>
+          <h3 style={{ margin: 0 }} data-section="Screen selection">Screen selection</h3>
           {productId && <button className="ghost" onClick={() => setAccordionOpen(false)}>Collapse</button>}
         </div>
         <p className="muted">Enter the full screen details — opening size and aspect ratio — then the engine ranks every LED product that fits. Pick one to attach components &amp; services below.</p>
@@ -3163,14 +3296,14 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       {/* Merged details form — only once a product is selected via the accordion. */}
       {productId && (
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Screen details</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Screen details">Screen details</h3>
         <p className="muted">
           Components and options &amp; services for <b>{selectedModel || `product ${productId}`}</b>
           {rotate ? ' (rotated)' : ''} · {w}×{h}mm{(orientation || selectedRatioLabel) ? ` · ${[orientation, selectedRatioLabel].filter(Boolean).join(' ')}` : ''}.
           Panel &amp; geometry are set above; edit them via <b>Expand / change</b>. All sent in one go when you add the screen.
         </p>
 
-        <h4 style={{ margin: '16px 0 4px' }}>Components</h4>
+        <h4 style={{ margin: '16px 0 4px' }} data-section="Components">Components</h4>
         <p className="muted" style={{ marginTop: 0 }}>
           Attach controllers, mediaplayers and peripherals — add as many as needed; each is priced with the screen.
           The controller is chosen automatically from the build's pixel count when you select a product; change or
@@ -3250,7 +3383,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
             </p>
           </div>
         </div>
-        <h4 style={{ margin: '16px 0 4px' }}>Options &amp; services</h4>
+        <h4 style={{ margin: '16px 0 4px' }} data-section="Options & services">Options &amp; services</h4>
         <p className="muted" style={{ marginTop: 0 }}>
           Frame, trim, install, freight, warranty and more — all optional; each is priced with the screen.
           {selectedOpts.gobId && ' GOB is set in the Environment & suitability section above.'}
@@ -3348,7 +3481,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
             </p>
           </div>
         </div>
-        <h4 style={{ margin: '14px 0 4px' }}>Housing &amp; descriptions</h4>
+        <h4 style={{ margin: '14px 0 4px' }} data-section="Housing & descriptions">Housing &amp; descriptions</h4>
         <div className="grid3">
           <div>
             <label>Back cover</label>
@@ -3716,14 +3849,38 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   const chosenDisplayId = lines.find((l) => l.itemType === 'display' && l.displayId)?.displayId;
   const chosenDisplayRow = chosenDisplayId ? catalog.find((x) => x.id === chosenDisplayId) : undefined;
   const chosenDisplayBrand = chosenDisplayRow ? displayBrandOf(chosenDisplayRow) : null;
-  // Mirrors LedAddForm: an unsaved display selection is losable work on a type switch.
+  // Feedback #41 / #58 — unsaved work on this form (mirrors LedAddForm): a display chosen but not
+  // added, or any field changed since the user started editing.
+  const unsaved = useUnsavedGuard();
+  const formDirty = useFormDirty({
+    lines, screenName, orientation, recessDepthMm, sunExposure, wallSubstrate, controllerLocation,
+    spaceAroundScreenMm, sharedDevicePlayers, sharedDeviceScreens, requiresAndroid, maxDepthMm, needsPc,
+    needsHardDrive, brightnessNits, dutyCycle, preferredBrand, serviceHoursId, warrantyId, installMethodId,
+  });
+  const isDirty = (!editScreen && !!chosenDisplayId) || formDirty.dirty;
   useEffect(() => {
-    onDirtyChange?.(!!chosenDisplayId && !editScreen);
-    return () => onDirtyChange?.(false);
-  }, [chosenDisplayId, editScreen, onDirtyChange]);
+    onDirtyChange?.(isDirty);
+    unsaved.setDirty(isDirty);
+  }, [isDirty, onDirtyChange, unsaved.setDirty]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => {
+    onDirtyChange?.(false);
+    unsaved.setDirty(false);
+    unsaved.registerSave(null);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const [saveErr, setSaveErr] = useState<string | null>(null);
+  useEffect(() => {
+    unsaved.registerSave(async () => {
+      if (lines.length === 0) {
+        setSaveErr('Add at least one item (a display) before saving this screen.');
+        return false;
+      }
+      return save();
+    });
+  });
 
-  const save = async () => {
+  const save = async (): Promise<boolean> => {
     setBusy(true);
+    setSaveErr(null);
     try {
       const items = lines.map((l) => ({
         itemType: l.itemType,
@@ -3762,9 +3919,10 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       if (isEditing && editScreen) {
         // V4 full re-edit — PUT replaces fields + items and re-prices.
         await api(`/quotes/${quote.id}/lcd-screens/${editScreen.id}`, { method: 'PUT', body: JSON.stringify(body) });
+        formDirty.reset();
         await onChange();
         onCancelEdit?.();
-        return;
+        return true;
       }
       await api(`/quotes/${quote.id}/lcd-screens`, { method: 'POST', body: JSON.stringify(body) });
       setLines(lcdDefaultLines(catalog)); // next screen starts with the default media player again
@@ -3777,14 +3935,20 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       setBrightnessNits('');
       setDutyCycle('');
       setPreferredBrand('');
+      formDirty.reset();
       await onChange();
+      return true;
+    } catch (e) {
+      // Before this, a failed save threw out of the click handler and nothing was shown.
+      setSaveErr(e instanceof Error ? e.message : 'Save failed');
+      return false;
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div>
+    <div onPointerDownCapture={formDirty.markInteraction} onKeyDownCapture={formDirty.markInteraction}>
       {isEditing && (
         <div className="card" style={{ borderColor: 'var(--accent, #4f46e5)', background: 'var(--accent-bg, rgba(79,70,229,0.06))' }}>
           <div className="list-row" style={{ alignItems: 'center' }}>
@@ -3848,7 +4012,7 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           </div>
         </div>
         {/* AA3a + intake-v2 — site requirements, brand preference, and display specs. */}
-        <h4 style={{ marginBottom: 6 }}>Site requirements &amp; display preferences</h4>
+        <h4 style={{ marginBottom: 6 }} data-section="Site requirements & display preferences">Site requirements &amp; display preferences</h4>
         <div className="grid3">
           <div>
             <label>Max mounting depth (mm)</label>
@@ -4112,8 +4276,9 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
             <span>{quote.currency?.code} {grand.toLocaleString()}</span>
           </div>
         </div>
+        {saveErr && <div className="error" style={{ marginTop: 10 }}>{saveErr}</div>}
         <div className="step-actions">
-          <button className="primary" onClick={save} disabled={busy || lines.length === 0}>
+          <button className="primary" onClick={() => void save()} disabled={busy || lines.length === 0}>
             {busy ? 'Saving…' : isEditing ? 'Save changes' : 'Add LCD screen to quote'}
           </button>
           {isEditing && (
@@ -4287,7 +4452,7 @@ function LedOptionsEditor({ quote, screen, onChange }: { quote: Quote; screen: L
           controller attached to a screen was invisible from the panel people actually open. */}
       {(screen.components?.length ?? 0) > 0 && (
         <>
-          <h4 style={{ margin: '14px 0 4px' }}>Components</h4>
+          <h4 style={{ margin: '14px 0 4px' }} data-section="Components">Components</h4>
           <div>
             {(screen.components ?? []).map((c) => {
               const def = LED_COMPONENT_TABLES.find((t) => t.componentType === c.componentType);
@@ -4306,7 +4471,7 @@ function LedOptionsEditor({ quote, screen, onChange }: { quote: Quote; screen: L
           </p>
         </>
       )}
-      <h4 style={{ margin: '14px 0 4px' }}>Housing &amp; descriptions</h4>
+      <h4 style={{ margin: '14px 0 4px' }} data-section="Housing & descriptions">Housing &amp; descriptions</h4>
       <div className="grid3">
         <div>
           <label title="Charge the controller once for this row instead of once per screen">
@@ -4754,6 +4919,43 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
   };
   const cancelEdit = () => setEditing(null);
 
+  // Feedback #41 / #57 / #49 / #66 — switching screen, adding a new one or cloning goes through the
+  // unsaved-changes guard, so edits on the open screen are never silently dropped.
+  const unsaved = useUnsavedGuard();
+  // Bumped to remount the open form clean (a new screen, or "Discard" on the floating bar).
+  const [formKey, setFormKey] = useState(0);
+  const editGuarded = (type: 'LED' | 'LCD', id: string) => unsaved.guard(() => startEdit(type, id));
+  const addNew = (type: 'LED' | 'LCD') =>
+    unsaved.guard(() => {
+      setEditing(null);
+      setExpanded(null);
+      setScreenType(type);
+      setFormKey((k) => k + 1);
+      if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  const discardChanges = () => {
+    unsaved.setDirty(false);
+    setFormDirty(false);
+    setFormKey((k) => k + 1);
+  };
+  // "LED 1", "LCD 2" — the screen's position in its list (feedback #49: identify Screen 1 etc.).
+  const ledNo = (id: string) => quote.ledScreens.findIndex((x) => x.id === id) + 1;
+  const lcdNo = (id: string) => quote.lcdScreens.findIndex((x) => x.id === id) + 1;
+  const editingLabel = (() => {
+    if (!editing) return null;
+    if (editing.type === 'LED') {
+      const sc = quote.ledScreens.find((x) => x.id === editing.id);
+      return `LED ${ledNo(editing.id)}${sc ? ` · ${ledScreenLabel(sc)}` : ''}`;
+    }
+    const sc = quote.lcdScreens.find((x) => x.id === editing.id);
+    return `LCD ${lcdNo(editing.id)}${sc ? ` · ${lcdScreenLabel(sc)}` : ''}`;
+  })();
+  const scrollToList = () =>
+    document.getElementById('screens-on-quote')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  // The wizard's sticky bar has a slot for this step's screen picker (feedback #57).
+  const [barSlot, setBarSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => { setBarSlot(document.getElementById('wizard-bar-slot')); }, []);
+
   // LED list management.
   const removeLed = async (sid: string) => {
     await api(`/quotes/${quote.id}/led-screens/${sid}`, { method: 'DELETE' });
@@ -4765,12 +4967,15 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
     await onChange();
   };
   // Feedback #67 — Clone: copy the screen, then open the copy in the editor for the small changes.
-  const cloneScreen = async (type: 'LED' | 'LCD', sid: string) => {
-    const path = type === 'LED' ? 'led-screens' : 'lcd-screens';
-    const copy = await api<{ id: string | number }>(`/quotes/${quote.id}/${path}/${sid}/duplicate`, { method: 'POST', body: JSON.stringify({}) });
-    await onChange();
-    startEdit(type, String(copy.id));
-  };
+  const cloneScreen = (type: 'LED' | 'LCD', sid: string) =>
+    unsaved.guard(() => {
+      void (async () => {
+        const path = type === 'LED' ? 'led-screens' : 'lcd-screens';
+        const copy = await api<{ id: string | number }>(`/quotes/${quote.id}/${path}/${sid}/duplicate`, { method: 'POST', body: JSON.stringify({}) });
+        await onChange();
+        startEdit(type, String(copy.id));
+      })();
+    });
   const moveLed = async (index: number, dir: -1 | 1) => {
     const ids = quote.ledScreens.map((s) => Number(s.id));
     const target = index + dir;
@@ -4791,17 +4996,68 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
   // the user is leaving a type they never added a screen for. Both are silent losses otherwise.
   const requestScreenType = (next: 'LED' | 'LCD') => {
     if (next === screenType) return;
+    // Unsaved edits → the wizard-wide dialog, which can also SAVE them (feedback #41).
+    if (unsaved.dirty) { unsaved.guard(() => setScreenType(next)); return; }
     if (formDirty || screenCountFor(screenType) === 0) { setPendingType(next); return; }
     setScreenType(next);
   };
 
   const totalScreens = quote.ledScreens.length + quote.lcdScreens.length;
 
+  const screenBar = (
+    <div className="screen-bar">
+      <b>
+        {editingLabel
+          ? `Editing ${editingLabel}`
+          : canWrite ? `New ${screenType} screen` : `${totalScreens} screen${totalScreens === 1 ? '' : 's'}`}
+      </b>
+      {unsaved.dirty && (
+        <span className="pill" style={{ background: 'rgba(245,158,11,0.18)', color: '#b45309' }}>Unsaved changes</span>
+      )}
+      {canWrite && totalScreens > 0 && (
+        <select
+          aria-label="Switch to another screen"
+          value={editing ? `${editing.type}:${editing.id}` : ''}
+          onChange={(e) => {
+            const [t, sid] = e.target.value.split(':');
+            if (t && sid) editGuarded(t as 'LED' | 'LCD', sid);
+          }}
+        >
+          <option value="">Go to screen…</option>
+          {quote.ledScreens.map((x, i) => (
+            <option key={`led-${x.id}`} value={`LED:${x.id}`}>LED {i + 1} · {ledScreenLabel(x)}</option>
+          ))}
+          {quote.lcdScreens.map((x, i) => (
+            <option key={`lcd-${x.id}`} value={`LCD:${x.id}`}>LCD {i + 1} · {lcdScreenLabel(x)}</option>
+          ))}
+        </select>
+      )}
+      {canWrite && <button type="button" className="ghost" onClick={() => addNew('LED')}>+ Add LED screen</button>}
+      {canWrite && <button type="button" className="ghost" onClick={() => addNew('LCD')}>+ Add LCD screen</button>}
+      {totalScreens > 0 && (
+        <button type="button" className="ghost" onClick={scrollToList}>All screens ({totalScreens}) ↓</button>
+      )}
+    </div>
+  );
+
   return (
     <div>
+      {barSlot && createPortal(screenBar, barSlot)}
+      {/* Feedback #58 — while the open screen has unsaved changes, Save / Discard float on screen. */}
+      {canWrite && unsaved.dirty && (
+        <div className="unsaved-bar" role="status">
+          <span>
+            Unsaved changes on <b>{editingLabel ?? `this new ${screenType} screen`}</b>
+          </span>
+          <button type="button" className="primary" onClick={() => void unsaved.saveNow()}>
+            {editing ? 'Save changes' : `Add ${screenType} screen to quote`}
+          </button>
+          <button type="button" className="ghost" onClick={discardChanges}>Discard</button>
+        </div>
+      )}
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }}>Select Screens</h3>
+          <h3 style={{ margin: 0 }} data-section="Select Screens">Select Screens</h3>
           <div style={{ display: 'flex', gap: 8 }}>
             {canWrite && !editing && (
               <>
@@ -4820,7 +5076,7 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
 
       {canWrite && screenType === 'LED' && (
         <LedAddForm
-          key={editLed ? `edit-${editLed.id}` : 'add'}
+          key={`${editLed ? `edit-${editLed.id}` : 'add'}-${formKey}`}
           quote={quote}
           onChange={onChange}
           editScreen={editLed}
@@ -4830,7 +5086,7 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
       )}
       {canWrite && screenType === 'LCD' && (
         <LcdAddForm
-          key={editLcd ? `edit-${editLcd.id}` : 'add'}
+          key={`${editLcd ? `edit-${editLcd.id}` : 'add'}-${formKey}`}
           quote={quote}
           onChange={onChange}
           editScreen={editLcd}
@@ -4849,8 +5105,8 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
         />
       )}
 
-      <div className="card">
-        <h3 style={{ marginTop: 0 }}>Screens on this quote ({totalScreens})</h3>
+      <div className="card" id="screens-on-quote" style={{ scrollMarginTop: 160 }}>
+        <h3 style={{ marginTop: 0 }} data-section="Screens on this quote">Screens on this quote ({totalScreens})</h3>
         {/* Just a list placeholder — the "screens are optional / licences only" explanation lives in
             NoScreensDialog so it is stated once, at the moment the user tries to move on. */}
         {totalScreens === 0 && <p className="muted">None yet.</p>}
@@ -4859,7 +5115,7 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
           <div key={`led-${s.id}`} style={{ borderBottom: '1px solid var(--border)', paddingBottom: 10, marginBottom: 10 }}>
             <div className="list-row">
               <div>
-                <span className="pill" style={{ marginRight: 6 }}>LED</span>
+                <span className="pill" style={{ marginRight: 6 }}>LED {i + 1}</span>
                 <b>{ledScreenLabel(s)}</b>{' '}
                 <span className="muted">
                   {[
@@ -4891,8 +5147,8 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                     ...(canWrite
                       ? ([
                           'divider',
-                          { label: '✎ Edit', onClick: () => startEdit('LED', s.id) },
-                          { label: '⧉ Clone (copy and edit)', onClick: () => void cloneScreen('LED', s.id) },
+                          { label: '✎ Edit', onClick: () => editGuarded('LED', s.id) },
+                          { label: '⧉ Clone (copy and edit)', onClick: () => cloneScreen('LED', s.id) },
                           { label: '▲ Move up', disabled: i === 0, onClick: () => moveLed(i, -1) },
                           { label: '▼ Move down', disabled: i === quote.ledScreens.length - 1, onClick: () => moveLed(i, 1) },
                           'divider',
@@ -4912,11 +5168,11 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
           </div>
         ))}
 
-        {quote.lcdScreens.map((s) => (
+        {quote.lcdScreens.map((s, i) => (
           <div key={`lcd-${s.id}`} style={{ borderBottom: '1px solid var(--border)', paddingBottom: 10, marginBottom: 10 }}>
             <div className="list-row">
               <div>
-                <span className="pill" style={{ marginRight: 6 }}>LCD</span>
+                <span className="pill" style={{ marginRight: 6 }}>LCD {i + 1}</span>
                 <b>{lcdScreenLabel(s)}</b>
               </div>
               <div className="row-actions" style={{ alignItems: 'center' }}>
@@ -4927,8 +5183,8 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                     { label: bkOpen.has(`lcd-${s.id}`) ? 'Hide cost breakdown' : 'Cost breakdown', onClick: () => toggleBk(`lcd-${s.id}`) },
                     ...(canWrite
                       ? ([
-                          { label: '✎ Edit', onClick: () => startEdit('LCD', s.id) },
-                          { label: '⧉ Clone (copy and edit)', onClick: () => void cloneScreen('LCD', s.id) },
+                          { label: '✎ Edit', onClick: () => editGuarded('LCD', s.id) },
+                          { label: '⧉ Clone (copy and edit)', onClick: () => cloneScreen('LCD', s.id) },
                         ] as RowMenuItem[])
                       : []),
                   ]}
@@ -4948,7 +5204,7 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
       {totalScreens > 0 && (
         <div className="card">
           <div className="topbar">
-            <h3 style={{ margin: 0 }}>Quote totals</h3>
+            <h3 style={{ margin: 0 }} data-section="Quote totals">Quote totals</h3>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               {priceBusy && <span className="muted" aria-live="polite">Updating…</span>}
               <button className="ghost" onClick={() => void loadPrice()} disabled={priceBusy}>↻ Refresh</button>
@@ -5070,7 +5326,7 @@ function LicenceStep({ quote, onChange }: { quote: Quote; onChange: () => Promis
     <div>
       {canWrite && (
         <div className="card">
-          <h3 style={{ marginTop: 0 }}>Add SeenCMP licence</h3>
+          <h3 style={{ marginTop: 0 }} data-section="Add SeenCMP licence">Add SeenCMP licence</h3>
           <div className="grid3">
             <div>
               <label>Screen type</label>
@@ -5952,7 +6208,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
     <div>
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }}>Totals</h3>
+          <h3 style={{ margin: 0 }} data-section="Totals">Totals</h3>
           <button className="primary" onClick={recompute} disabled={busy}>
             {busy ? 'Recomputing…' : '↻ Recompute'}
           </button>
@@ -5969,7 +6225,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
           of the process, once the final figure has been reviewed or the customer has come back. */}
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }}>Discount override</h3>
+          <h3 style={{ margin: 0 }} data-section="Discount override">Discount override</h3>
           {discSavedAt && !discDirty && <span className="muted">✓ Saved {discSavedAt}</span>}
         </div>
         {!canWrite ? (
@@ -6107,7 +6363,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
 
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }}>Itemised price</h3>
+          <h3 style={{ margin: 0 }} data-section="Itemised price">Itemised price</h3>
           <button
             className="primary"
             onClick={loadPrice}
@@ -6275,7 +6531,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Documents</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Documents">Documents</h3>
         <div className="row-actions">
           <button onClick={() => downloadFile(`/quotes/${quote.id}/export.pdf`, `quote-${quote.jobReference}.pdf`)}>
             ⬇ Proposal PDF
@@ -6316,7 +6572,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
 
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }}>Files &amp; re-run</h3>
+          <h3 style={{ margin: 0 }} data-section="Files & re-run">Files &amp; re-run</h3>
           {canWrite && (
             <button className="primary" onClick={rerun} disabled={rerunning}>
               {rerunning ? 'Re-running…' : '↻ Re-run'}
@@ -6382,7 +6638,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Proposal text</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Proposal text">Proposal text</h3>
         <p className="muted" style={{ marginTop: 0 }}>
           One item per line. This text flows into the proposal PDF and is captured in version
           snapshots. Empty groups fall back to the standard defaults in the PDF.
@@ -6419,7 +6675,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
       </div>
 
       <div className="card" style={{ borderLeft: '4px solid var(--accent, #6d6bf6)' }}>
-        <h3 style={{ marginTop: 0 }}>Assumptions &amp; risks</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Assumptions & risks">Assumptions &amp; risks</h3>
         <p className="muted" style={{ marginTop: 0 }}>
           Manual register highlighted before finalisation. Assumptions come from the proposal text
           above (Assumptions group); risks are captured here. Both flow into the proposal PDF and the
@@ -6510,7 +6766,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Validation</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Validation">Validation</h3>
         {!validation && <p className="muted">Checking…</p>}
         {validation && validation.screens.length === 0 && validation.anomalies.length === 0 && (
           <p className="muted">No LED screens to validate.</p>
@@ -6639,7 +6895,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
         );
         return (
           <div className="card">
-            <h3 style={{ marginTop: 0 }}>Review &amp; approval</h3>
+            <h3 style={{ marginTop: 0 }} data-section="Review & approval">Review &amp; approval</h3>
             <p className="muted" style={{ marginTop: 0 }}>
               BR-001: a quote must pass a technical review then a commercial review before it can be issued.
               Approvals count only for the current revision (v{quote.lockVersion}).
@@ -6675,7 +6931,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
               </div>
             )}
 
-            <h3 style={{ margin: '18px 0 0' }}>Workflow</h3>
+            <h3 style={{ margin: '18px 0 0' }} data-section="Workflow">Workflow</h3>
             <div className="row-actions">
               <button onClick={() => setStatus('in_review')}>Send to review</button>
               <button onClick={() => setStatus('technical_review')}>Start technical review</button>
@@ -6714,7 +6970,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
 
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }}>Versions</h3>
+          <h3 style={{ margin: 0 }} data-section="Versions">Versions</h3>
           <button className="primary" onClick={saveVersion}>＋ Save version</button>
         </div>
         {versions.length === 0 && <p className="muted">No saved versions yet.</p>}
@@ -6748,7 +7004,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
       {versionView && <VersionViewModal view={versionView} cur={cur} onClose={() => setVersionView(null)} />}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Compare versions</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Compare versions">Compare versions</h3>
         {versions.length < 2 && (
           <p className="muted">Save at least two versions to compare them.</p>
         )}
@@ -6829,7 +7085,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Change history</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Change history">Change history</h3>
         {audit.length === 0 && <p className="muted">No history yet.</p>}
         {audit.slice(0, 30).map((a) => (
           <div className="audit-line" key={a.id}>
