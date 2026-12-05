@@ -2270,12 +2270,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
             <label>Allow rotation</label>
             <input type="checkbox" checked={rotate} onChange={(e) => setRotate(e.target.checked)} style={{ width: 'auto' }} />
           </div>
-          {/* Flatness sits with the geometry controls: it is a property of the opening being
-              specified, not of the housing chosen later. */}
-          <div>
-            <label title="The opening must be flat — no bow or curvature in the mounting surface">Flatness critical</label>
-            <input type="checkbox" checked={flatnessRequired} onChange={(e) => setFlatnessRequired(e.target.checked)} style={{ width: 'auto' }} />
-          </div>
+          {/* Feedback #17 — "Flatness critical" removed from the form (Seen doesn't use it). The flag only
+              fed the PM hand-off; a screen that already has it keeps its stored value on save. */}
           {/* AA2 per-job override. Shown ONLY when the client actually restricts ratios — otherwise
               it is a control with nothing to switch off. The client record is left untouched: this
               waives the filter for this search, and the screen still raises the advisory
