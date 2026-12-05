@@ -209,3 +209,21 @@ td.actions { text-align: right; }
   letter-spacing: 0.5px;
 }
 .summary-tab:hover { filter: brightness(1.08); }
+
+/* Feedback #36 — floating "go to top" button (components/GoToTop.tsx). */
+.go-to-top {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 45;
+  padding: 10px 14px;
+  background: var(--accent);
+  color: var(--on-accent);
+  border: none;
+  border-radius: 999px;
+  box-shadow: 0 2px 12px var(--shadow);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+.go-to-top:hover { filter: brightness(1.08); }

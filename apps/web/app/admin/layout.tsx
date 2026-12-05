@@ -8,6 +8,7 @@ import { api, clearToken, getRole, getToken, type Role } from '@/lib/api';
 import type { TableDef } from '@/lib/types';
 import ThemeToggle from '@/components/ThemeToggle';
 import ChangePasswordButton from '@/components/ChangePasswordDialog';
+import GoToTop from '@/components/GoToTop';
 import Logo from '@/components/Logo';
 
 // Top-level nav items and which roles may see them.
@@ -106,6 +107,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
         </div>
       </aside>
       <main className="main">{children}</main>
+      <GoToTop />
     </div>
   );
 }

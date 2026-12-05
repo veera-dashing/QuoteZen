@@ -8,6 +8,7 @@ import { clearToken, getRole, getToken, type Role } from '@/lib/api';
 import ThemeToggle from '@/components/ThemeToggle';
 import Logo from '@/components/Logo';
 import ChangePasswordButton from '@/components/ChangePasswordDialog';
+import GoToTop from '@/components/GoToTop';
 
 export default function QuotesLayout({ children }: { children: ReactNode }) {
   const router = useRouter();
@@ -53,6 +54,7 @@ export default function QuotesLayout({ children }: { children: ReactNode }) {
       <main className="main" style={{ maxWidth: 1440, margin: '0 auto' }}>
         {children}
       </main>
+      <GoToTop />
     </div>
   );
 }
