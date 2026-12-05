@@ -1846,32 +1846,25 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     return { w, h };
   };
 
-  // Workbook rule (E11/E12): orientation + ratio + one dimension → fill the other so the longer axis
-  // matches orientation (Landscape → width is the long axis; Portrait → height is the long axis).
-  // Editing one dimension recomputes the other; both stay editable (the user can override).
-  const recalcDim = (changed: 'w' | 'h', value: string, ori = orientation, ratioId = aspectRatioId) => {
+  // Aspect ratio + one dimension → fill the other (both stay editable; the user can override).
+  // Feedback #15 — LED has no Orientation field any more: the ratio is read as width:height as listed
+  // (16:9 = landscape, 9:16 = portrait — both are in the ratio list), and the stored orientation is
+  // worked out from the dimensions on save (see ledOrientation).
+  const recalcDim = (changed: 'w' | 'h', value: string, ratioId = aspectRatioId) => {
     const ratio = parseRatio(ratios.find((r) => r.id === ratioId)?.ratioLabel);
     if (changed === 'w') setW(value);
     else setH(value);
-    if (!ratio || !ori) return;
-    const minSide = Math.min(ratio.w, ratio.h);
-    const maxSide = Math.max(ratio.w, ratio.h);
+    if (!ratio) return;
     const n = Number(value);
     if (!(n > 0)) return;
-    if (ori === 'Landscape') {
-      // width is the long axis → height = width * (short/long)
-      if (changed === 'w') setH(String(Math.round(n * (minSide / maxSide))));
-      else setW(String(Math.round(n * (maxSide / minSide))));
-    } else {
-      // Portrait: height is the long axis → width = height * (short/long)
-      if (changed === 'h') setW(String(Math.round(n * (minSide / maxSide))));
-      else setH(String(Math.round(n * (maxSide / minSide))));
-    }
+    if (changed === 'w') setH(String(Math.round(n * (ratio.h / ratio.w))));
+    else setW(String(Math.round(n * (ratio.w / ratio.h))));
   };
 
-  // Re-run the auto-calc from the current width when orientation/ratio changes.
-  const onOrientationChange = (v: string) => { setOrientation(v); recalcDim('w', w, v, aspectRatioId); };
-  const onRatioChange = (v: string) => { setAspectRatioId(v); recalcDim('w', w, orientation, v); };
+  // Re-run the auto-calc from the current width when the ratio changes.
+  const onRatioChange = (v: string) => { setAspectRatioId(v); recalcDim('w', w, v); };
+  // Orientation is no longer asked for an LED screen (feedback #15) — it follows the dimensions.
+  const ledOrientation = Number(w) > 0 && Number(h) > 0 ? (Number(w) >= Number(h) ? 'Landscape' : 'Portrait') : orientation;
 
   // W0: the selection query body shared by configure() and loadTiers(). Environment + viewing
   // distance are optional and only sent when set; intake is passed for tree-based selection.
@@ -2057,7 +2050,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         rotateCabinets: rotate,
         intakeAnswers: intake,
         // S1 inputs (only sent when set).
-        ...(orientation ? { orientation } : {}),
+        ...(ledOrientation ? { orientation: ledOrientation } : {}),
         ...(aspectRatioId ? { aspectRatioId: Number(aspectRatioId) } : {}),
         components: componentPayload(),
         // Options & services FKs (only the selected ones).
@@ -2237,7 +2230,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
               <b>{selectedModel || `Product ${productId}`}</b>{rotate ? ' (rot)' : ''}{' '}
               <span className="muted">
                 · {w}×{h}mm
-                {(orientation || selectedRatioLabel) ? ` · ${[orientation, selectedRatioLabel].filter(Boolean).join(' ')}` : ''}
+                {(ledOrientation || selectedRatioLabel) ? ` · ${[ledOrientation, selectedRatioLabel].filter(Boolean).join(' ')}` : ''}
               </span>
             </div>
             <button className="ghost" onClick={() => setAccordionOpen(true)}>Expand / change</button>
@@ -2249,7 +2242,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           <h3 style={{ margin: 0 }}>Screen selection</h3>
           {productId && <button className="ghost" onClick={() => setAccordionOpen(false)}>Collapse</button>}
         </div>
-        <p className="muted">Enter the full screen details — opening size, orientation and aspect ratio — then the engine ranks every LED product that fits. Pick one to attach components &amp; services below.</p>
+        <p className="muted">Enter the full screen details — opening size and aspect ratio — then the engine ranks every LED product that fits. Pick one to attach components &amp; services below.</p>
         <div className="grid3">
           <div><label>Screen name</label><input value={name} onChange={(e) => setName(e.target.value)} /></div>
           <div>
@@ -2262,16 +2255,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
             <label style={Number(h) > 0 ? undefined : { color: 'var(--danger, #dc2626)' }}>Height (mm) *</label>
             <input type="number" step="any" min={0} value={h} onChange={(e) => recalcDim('h', e.target.value)} />
           </div>
-          <div>
-            <label>Orientation</label>
-            <SearchSelect
-              value={orientation}
-              onChange={onOrientationChange}
-              allowEmpty
-              placeholder="Select orientation…"
-              options={[{ value: 'Landscape', label: 'Landscape' }, { value: 'Portrait', label: 'Portrait' }]}
-            />
-          </div>
+          {/* Feedback #15 — no Orientation on LED (LCD only); it follows width vs height. */}
           <div>
             <label>Aspect ratio</label>
             <SearchSelect
@@ -2316,7 +2300,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           )}
         </div>
         <p className="muted" style={{ marginTop: 4 }}>
-          Pick orientation + an aspect ratio and one dimension auto-fills the other (still editable).
+          Pick an aspect ratio (16:9 is landscape, 9:16 portrait) and one dimension auto-fills the other (still editable).
         </p>
         {/* LED Selection Tree: Guided Product Intake Questionnaire */}
         <div style={{ marginTop: 16, border: '1px solid var(--border, #e2e8f0)', borderRadius: 8, padding: 14, background: 'var(--bg-subtle, rgba(0,0,0,0.02))' }}>
