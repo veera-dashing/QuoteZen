@@ -1685,7 +1685,11 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   );
   // AA1 — recess/cavity depth (mm); descriptive site-prep detail.
   const [recessDepthMm, setRecessDepthMm] = useState(editScreen?.recessDepthMm != null ? String(editScreen.recessDepthMm) : '');
-  const [sunExposure, setSunExposure] = useState(editScreen?.sunExposure ?? '');
+  // Feedback #35 — one sun question per screen. A screen saved before this only had the questionnaire's
+  // "Direct sunlight?" answer, so that seeds the field when the screen has no sun exposure yet.
+  const [sunExposure, setSunExposure] = useState(
+    editScreen?.sunExposure ?? (editScreen?.intakeAnswers?.directSunlight === 'Yes' ? 'Direct' : ''),
+  );
   const [wallSubstrate, setWallSubstrate] = useState(editScreen?.wallSubstrate ?? '');
   const [controllerLocation, setControllerLocation] = useState(editScreen?.controllerLocation ?? '');
   const [spaceAroundScreenMm, setSpaceAroundScreenMm] = useState(editScreen?.spaceAroundScreenMm != null ? String(editScreen.spaceAroundScreenMm) : '');
@@ -1886,6 +1890,12 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   // Orientation is no longer asked for an LED screen (feedback #15) — it follows the dimensions.
   const ledOrientation = Number(w) > 0 && Number(h) > 0 ? (Number(w) >= Number(h) ? 'Landscape' : 'Portrait') : orientation;
 
+  // Feedback #35 — the questionnaire's "Direct sunlight?" is no longer asked: it follows the screen's
+  // Sun exposure (Direct → Yes), so the high-brightness selection rule (r95) still fires.
+  const intakeToSend: LedIntakeInput = sunExposure
+    ? { ...intake, directSunlight: sunExposure === 'Direct' ? 'Yes' : 'No' }
+    : intake;
+
   // W0: the selection query body shared by configure() and loadTiers(). Environment + viewing
   // distance are optional and only sent when set; intake is passed for tree-based selection.
   const selectionBody = () => ({
@@ -1893,7 +1903,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     desiredHeightMm: Number(h),
     allowRotation: rotate,
     ignoreClientRatios,
-    intake,
+    intake: intakeToSend,
     environment: intake.environment ? intake.environment.toLowerCase() : environment ? environment : undefined,
     ...(Number(viewingDistanceM) > 0 ? { viewingDistanceM: Number(viewingDistanceM) } : {}),
   });
@@ -2068,7 +2078,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         desiredWidthMm: Number(w),
         desiredHeightMm: Number(h),
         rotateCabinets: rotate,
-        intakeAnswers: intake,
+        intakeAnswers: intakeToSend,
         // S1 inputs (only sent when set).
         ...(ledOrientation ? { orientation: ledOrientation } : {}),
         ...(aspectRatioId ? { aspectRatioId: Number(aspectRatioId) } : {}),
@@ -2289,6 +2299,13 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           <div>
             <label>Allow rotation</label>
             <input type="checkbox" checked={rotate} onChange={(e) => setRotate(e.target.checked)} style={{ width: 'auto' }} />
+          </div>
+          {/* Feedback #35 — the ONE sun question for this screen, asked before Find best fit so it can
+              steer the selection (Direct → high-brightness rule). Moved up from "Housing & descriptions". */}
+          <div>
+            <label title="Sun falling on THIS screen — a shaded wall and a west-facing window in the same job differ">Sun exposure</label>
+            <SearchSelect value={sunExposure} onChange={setSunExposure} allowEmpty placeholder="—"
+              options={[{ value: 'None', label: 'None' }, { value: 'Indirect', label: 'Indirect' }, { value: 'Direct', label: 'Direct (high brightness needed)' }]} />
           </div>
           {/* Feedback #17 — "Flatness critical" removed from the form (Seen doesn't use it). The flag only
               fed the PM hand-off; a screen that already has it keeps its stored value on save. */}
@@ -2514,17 +2531,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                         />
                       </div>
 
-                      <div>
-                        <label style={{ fontSize: 12 }}>Direct Sunlight onto Screen?</label>
-                        <SearchSelect
-                          value={intake.directSunlight || 'No'}
-                          onChange={(v) => setIntake((p) => ({ ...p, directSunlight: v as any }))}
-                          options={[
-                            { value: 'No', label: 'No' },
-                            { value: 'Yes', label: 'Yes (High brightness needed)' },
-                          ]}
-                        />
-                      </div>
+                      {/* Feedback #35 — "Direct Sunlight onto Screen?" is answered by the screen's
+                          Sun exposure field (above, next to the size) instead of being asked twice. */}
                     </>
                   )}
 
@@ -3349,11 +3357,6 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           <div>
             <label>Recess depth (mm)</label>
             <input type="number" min={0} value={recessDepthMm} onChange={(e) => setRecessDepthMm(e.target.value)} placeholder="optional" />
-          </div>
-          <div>
-            <label title="Sun falling on THIS screen — a shaded wall and a west-facing window in the same job differ">Sun exposure</label>
-            <SearchSelect value={sunExposure} onChange={setSunExposure} allowEmpty placeholder="—"
-              options={[{ value: 'None', label: 'None' }, { value: 'Indirect', label: 'Indirect' }, { value: 'Direct', label: 'Direct' }]} />
           </div>
           <div>
             <label title="What THIS screen mounts to — drives the fixing method">Wall substrate</label>
