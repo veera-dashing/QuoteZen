@@ -797,6 +797,12 @@ export interface PriceSection {
   targetId?: string;
   /** The computed price before any override — shown alongside the pinned value. */
   computedTotal?: string;
+  /**
+   * Feedback #45 — this screen's own margin (fraction 0..1) on its effective sell, before the
+   * quote-level discount — the per-screen slice of {@link computeMargin}. Admin only (cost-derived),
+   * null otherwise.
+   */
+  margin?: string | null;
 }
 
 /** A flagged active override surfaced to the client (P1-17.2/.3). */
@@ -920,15 +926,23 @@ export const priceQuote = async (actor: Actor, id: bigint) => {
   const discountAmount = computeQuoteTotals(quote, ovMap, defaultDiscount, licenceRows).discount.amount;
 
   const sections: PriceSection[] = [];
+  // Feedback #45 — per-screen margin, same basis as computeMargin (cost undiscounted, sell after
+  // per-line discounts / override). Admin only.
+  const screenMargin = (cost: Parameters<typeof marginOf>[0], sell: Parameters<typeof marginOf>[1]): string | null =>
+    showCost ? round(marginOf(cost, sell), 4).toString() : null;
   for (const s of quote.ledScreens) {
     const eff = effectiveLedScreenSell(ovMap, s.id, dec(s.priceTotal));
+    const ledSell = eff.overridden ? eff.value : ledScreenDiscountedSell(ovMap, s).toString();
+    // Per unit on both sides (cost lines and sell are per screen), so qty does not change the ratio.
+    const ledCost = sum(s.costBreakdown.filter((l) => l.cost).map((l) => l.cost!.toString()));
     // V2 — the section total is the EFFECTIVE per-unit sell that rolls into the totals: an active
     // override pins it (per-line discounts ignored), else it's the per-line-discounted sell.
     sections.push({
       type: 'led',
       name: s.screenName ?? 'LED screen',
       screenId: s.id.toString(),
-      total: eff.overridden ? eff.value : ledScreenDiscountedSell(ovMap, s).toString(),
+      total: ledSell,
+      margin: screenMargin(ledCost, ledSell),
       overridden: eff.overridden,
       targetId: s.id.toString(),
       computedTotal: dec(s.priceTotal),
@@ -954,6 +968,10 @@ export const priceQuote = async (actor: Actor, id: bigint) => {
       screenId: s.id.toString(),
       // V2 — effective sell after per-line discounts (what rolls into totals).
       total: lcdScreenDiscountedSell(s).toString(),
+      margin: screenMargin(
+        sum(s.items.filter((i) => i.unitCost).map((i) => round(Number(i.unitCost) * Number(i.qty)).toString())),
+        lcdScreenDiscountedSell(s),
+      ),
       computedTotal: dec(s.priceTotal),
       lines: s.items.map((i) => {
         const disc = lineDisc(i.discountPct);

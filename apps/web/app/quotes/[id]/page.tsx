@@ -4692,6 +4692,11 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
           </s>
         )}
         {cur} {effective.toLocaleString()}
+        {section?.margin != null && (
+          <span style={{ marginLeft: 8 }}>
+            <ScreenMarginPill margin={section.margin} floor={price?.totals.marginFloor ?? null} />
+          </span>
+        )}
       </span>
     );
   };
@@ -5399,6 +5404,27 @@ interface PriceLine {
 interface PriceSection {
   type: 'led' | 'lcd' | 'licence'; name: string; screenId?: string; lines: PriceLine[]; total: string;
   overridden?: boolean; targetId?: string; computedTotal?: string;
+  /** Feedback #45 — this screen's margin (fraction 0..1); admin only, else null/absent. */
+  margin?: string | null;
+}
+
+/**
+ * Feedback #45 — a screen's own margin as a small pill ("Margin 31.2%"), red under the floor.
+ * Renders nothing when the margin isn't returned (non-admin roles never see cost-derived figures).
+ */
+function ScreenMarginPill({ margin, floor }: { margin?: string | null; floor?: number | null }) {
+  if (margin == null) return null;
+  const m = Number(margin);
+  const below = floor != null && m < floor;
+  return (
+    <span
+      className="pill"
+      title={`This screen's margin (before any quote-level discount)${below ? ' — below the margin floor' : ''}`}
+      style={below ? { background: 'var(--danger-bg, #fee2e2)', color: 'var(--danger, #dc2626)' } : undefined}
+    >
+      Margin {(m * 100).toFixed(1)}%
+    </span>
+  );
 }
 interface OverrideSummary {
   id: string; targetType: string; targetId: string | null; fieldName: string;
@@ -6120,6 +6146,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
                       </span>
                     )}
                     <span>{cur} {Number(sec.total).toLocaleString()}</span>
+                    <ScreenMarginPill margin={sec.margin} floor={price.totals.marginFloor} />
                     {editable && editOverride !== sec.targetId && (
                       <button
                         className="ghost"
