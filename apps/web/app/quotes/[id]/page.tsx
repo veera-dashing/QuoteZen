@@ -1257,14 +1257,34 @@ const CONFIG_COLUMNS: Array<{ key: ConfigSortKey; label: string; num?: boolean }
   { key: 'confidence', label: 'Confidence', num: true },
 ];
 
-// U9: the free-text haystack for a config row — human-readable fields joined + lowercased.
+// U9: the free-text haystack for a config row — every column shown in the table, joined + lowercased.
+// Feedback #28 — it now also carries pixel pitch ("1.8", "p1.8", "1.8mm"), resolution, cabinets,
+// fill, lead time, confidence and the Cut? / GOB / curved / transparent flags, so any string a user
+// can see in the row refines the list.
 function configSearchText(o: ConfigOption): string {
+  const pitch = Number.isFinite(o.pixelPitchMm) && o.pixelPitchMm > 0 ? String(o.pixelPitchMm) : '';
   return [
     o.model, o.manufacturerName, o.ratioLabel,
     `${o.widthMm}×${o.heightMm}`, `${o.widthMm}x${o.heightMm}`,
     o.sizeMode, sizeLabel(o), toleranceLabel(o),
     o.rotated ? 'rotated rot' : '',
+    pitch && `${pitch} p${pitch} ${pitch}mm`,
+    `${o.resolutionWpx}×${o.resolutionHpx}`, `${o.resolutionWpx}x${o.resolutionHpx}`,
+    `${o.cabinetsWide}x${o.cabinetsHigh}`, `${o.cabinetCount} cabinets`,
+    `${o.fillPercent}%`,
+    o.leadTimeDays != null ? `${o.leadTimeDays}d ${o.leadTimeDays} days` : '',
+    `${o.confidence}`,
+    o.cutCabinetSuggested ? 'cut' : 'no cut',
+    o.gobRecommended ? 'gob' : '',
+    o.supportsCurved ? 'curved' : '',
+    o.isTransparent ? 'transparent' : '',
   ].filter(Boolean).join(' ').toLowerCase();
+}
+
+/** Feedback #28 — every word typed must appear somewhere in the row ("zonepro 1.8" = ZonePro AND 1.8mm). */
+function configMatches(o: ConfigOption, query: string): boolean {
+  const hay = configSearchText(o);
+  return query.split(/\s+/).filter(Boolean).every((word) => hay.includes(word));
 }
 
 // U9: extract the comparable value for a sort key. Numeric keys → number|null; text/bool → string|null.
@@ -2945,7 +2965,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         const CONFIG_CAP = 50;
         const banded = withinBand(options, selectedBand);
         const q = configSearch.trim().toLowerCase();
-        const searched = q ? banded.filter((o) => configSearchText(o).includes(q)) : banded;
+        const searched = q ? banded.filter((o) => configMatches(o, q)) : banded;
         const shownOptions = sortConfigs(searched, sortKey, sortDir);
         const capped = shownOptions.slice(0, CONFIG_CAP);
         return (
@@ -2971,7 +2991,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                 type="text"
                 value={configSearch}
                 onChange={(e) => setConfigSearch(e.target.value)}
-                placeholder="Search configurations…"
+                placeholder="Search — model, maker, pitch (1.8), size, ratio…"
                 style={{ width: '100%', maxWidth: 360 }}
                 aria-label="Search configurations"
               />
