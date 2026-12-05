@@ -35,7 +35,7 @@ const defaultLcdMediaplayer = (rows: readonly Opt[]): Opt | undefined =>
   rows.find(
     (o) =>
       (o.category ?? '').toLowerCase().includes('mediaplayer') &&
-      /^seencmp windows mediaplayer/i.test((o.model ?? '').trim()) &&
+      /^seencmp windows mediaplayer\b/i.test((o.model ?? '').trim()) &&
       /f106d/i.test(o.model ?? ''),
   );
 const clientSuppliesMediaplayer = (q: { mediaPlayerSupply?: string | null }): boolean =>
