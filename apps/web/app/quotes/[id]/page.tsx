@@ -4764,9 +4764,12 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
     await api(`/quotes/${quote.id}/led-screens/${sid}/qty`, { method: 'PATCH', body: JSON.stringify({ qty }) });
     await onChange();
   };
-  const duplicateLed = async (sid: string) => {
-    await api(`/quotes/${quote.id}/led-screens/${sid}/duplicate`, { method: 'POST', body: JSON.stringify({}) });
+  // Feedback #67 — Clone: copy the screen, then open the copy in the editor for the small changes.
+  const cloneScreen = async (type: 'LED' | 'LCD', sid: string) => {
+    const path = type === 'LED' ? 'led-screens' : 'lcd-screens';
+    const copy = await api<{ id: string | number }>(`/quotes/${quote.id}/${path}/${sid}/duplicate`, { method: 'POST', body: JSON.stringify({}) });
     await onChange();
+    startEdit(type, String(copy.id));
   };
   const moveLed = async (index: number, dir: -1 | 1) => {
     const ids = quote.ledScreens.map((s) => Number(s.id));
@@ -4889,7 +4892,7 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                       ? ([
                           'divider',
                           { label: '✎ Edit', onClick: () => startEdit('LED', s.id) },
-                          { label: 'Duplicate', onClick: () => duplicateLed(s.id) },
+                          { label: '⧉ Clone (copy and edit)', onClick: () => void cloneScreen('LED', s.id) },
                           { label: '▲ Move up', disabled: i === 0, onClick: () => moveLed(i, -1) },
                           { label: '▼ Move down', disabled: i === quote.ledScreens.length - 1, onClick: () => moveLed(i, 1) },
                           'divider',
@@ -4922,7 +4925,12 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                   active={bkOpen.has(`lcd-${s.id}`) || (editing?.type === 'LCD' && editing.id === s.id)}
                   items={[
                     { label: bkOpen.has(`lcd-${s.id}`) ? 'Hide cost breakdown' : 'Cost breakdown', onClick: () => toggleBk(`lcd-${s.id}`) },
-                    ...(canWrite ? ([{ label: '✎ Edit', onClick: () => startEdit('LCD', s.id) }] as RowMenuItem[]) : []),
+                    ...(canWrite
+                      ? ([
+                          { label: '✎ Edit', onClick: () => startEdit('LCD', s.id) },
+                          { label: '⧉ Clone (copy and edit)', onClick: () => void cloneScreen('LCD', s.id) },
+                        ] as RowMenuItem[])
+                      : []),
                   ]}
                 />
               </div>

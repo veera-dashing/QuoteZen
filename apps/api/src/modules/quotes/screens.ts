@@ -1316,6 +1316,11 @@ export const duplicateLedScreen = async (userId: bigint, quoteId: bigint, screen
         priceFrameTrim: source.priceFrameTrim,
         priceServices: source.priceServices,
         priceTotal: source.priceTotal,
+        // Feedback #67 — these were not copied, so a duplicated screen lost its questionnaire answers,
+        // its labour-hours override and its shared-controller flag.
+        intakeAnswers: source.intakeAnswers ?? undefined,
+        labourHoursOverride: source.labourHoursOverride,
+        sharedController: source.sharedController,
         components: {
           create: source.components.map((c) => ({
             componentType: c.componentType,
@@ -1350,6 +1355,40 @@ export const duplicateLedScreen = async (userId: bigint, quoteId: bigint, screen
     return created;
   });
   return copy;
+};
+
+/**
+ * Feedback #67 — clone an LCD screen: a deep copy of the screen row and its items (display, media
+ * player, brackets, services, manual lines — with their prices and per-line discounts), placed last,
+ * named "<name> (copy)". Every column is copied, so a field added to the table later is not lost.
+ * The caller recomputes the quote rollup.
+ */
+export const duplicateLcdScreen = async (userId: bigint, quoteId: bigint, screenId: bigint) => {
+  const source = await prisma.quoteLcdScreen.findFirst({ where: { id: screenId, quoteId }, include: { items: true } });
+  if (!source) throw notFound('LCD screen', screenId.toString());
+  const { id: _id, quoteId: _quoteId, items, sortOrder: _sortOrder, screenName, ...columns } = source;
+  return prisma.$transaction(async (tx) => {
+    const maxOrder = await tx.quoteLcdScreen.aggregate({ where: { quoteId }, _max: { sortOrder: true } });
+    const created = await tx.quoteLcdScreen.create({
+      data: {
+        ...columns,
+        quoteId,
+        sortOrder: (maxOrder._max.sortOrder ?? -1) + 1,
+        screenName: `${screenName ?? 'LCD screen'} (copy)`,
+        items: { create: items.map(({ id: _itemId, quoteLcdScreenId: _parent, ...item }) => item) },
+      },
+      include: { items: true },
+    });
+    await recordAudit(tx, {
+      quoteId,
+      userId,
+      action: 'create',
+      entityTable: 'quote_lcd_screens',
+      entityId: created.id,
+      changes: [{ field: 'duplicated_from', oldValue: null, newValue: screenId.toString() }],
+    });
+    return created;
+  });
 };
 
 /** Set LED screen order from a full list of ids (index → sortOrder). All ids must belong to the quote. */

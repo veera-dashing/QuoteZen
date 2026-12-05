@@ -71,6 +71,7 @@ import {
   optionsForQuote,
   lcdOptionsForQuote,
   deleteLedScreen,
+  duplicateLcdScreen,
   duplicateLedScreen,
   reorderLedScreens,
   setLedScreenQty,
@@ -457,6 +458,16 @@ export const quoteRoutes = async (
     await assertOwnership(id, actor(request));
     const { screenId } = parse(z.object({ screenId: z.coerce.bigint() }), request.params);
     const screen = await duplicateLedScreen(userId(request), id, screenId);
+    await recomputeQuote(userId(request), id);
+    return reply.code(201).send(screen);
+  });
+
+  // Feedback #67 — clone an LCD screen (deep copy of the screen + its items), then recompute.
+  app.post('/quotes/:id/lcd-screens/:screenId/duplicate', write, async (request, reply) => {
+    const { id } = parse(idParam, request.params);
+    await assertOwnership(id, actor(request));
+    const { screenId } = parse(z.object({ screenId: z.coerce.bigint() }), request.params);
+    const screen = await duplicateLcdScreen(userId(request), id, screenId);
     await recomputeQuote(userId(request), id);
     return reply.code(201).send(screen);
   });
