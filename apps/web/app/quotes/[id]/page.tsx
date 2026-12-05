@@ -182,6 +182,12 @@ export default function QuoteWizard() {
     refetch().catch((e) => setError(e.message));
   }, [refetch]);
 
+  // Feedback #14 — every step change (Next, Back, Skip, a step tab) starts at the top of the new
+  // step; before, the page kept the old scroll position and opened mid-way down the next step.
+  useEffect(() => {
+    if (typeof window !== 'undefined') window.scrollTo({ top: 0 });
+  }, [step]);
+
   if (error) return <div className="error">{error}</div>;
   if (!isNew && !quote) return <div className="muted">Loading…</div>;
 
