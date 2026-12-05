@@ -1477,7 +1477,7 @@ function NoScreensDialog({ onCancel, onContinue }: { onCancel: () => void; onCon
         <h3 id="no-screens-title" style={{ marginTop: 0 }}>No screens added to this quote</h3>
         <p className="muted" style={{ marginTop: 0 }}>
           This quote has no LED or LCD screens. If you configured one, remember that it is only saved
-          once you choose <strong>+ Add screen</strong> — configuring alone does not add it.
+          once you choose <strong>Add LED screen to quote</strong> (or <strong>Add LCD screen to quote</strong>) — configuring alone does not add it.
         </p>
         <p className="muted">
           Screens are optional: you can continue, and the quote will price only its licences and services.
@@ -1520,8 +1520,8 @@ function UnsavedScreenDialog({ from, to, hasUnsavedSelection, onCancel, onDiscar
         </h3>
         <p className="muted" style={{ marginTop: 0 }}>
           {hasUnsavedSelection
-            ? `You have configured a ${from} screen but not added it to the quote. Selecting a product is not the same as adding it — choose "+ Add screen" to save it.`
-            : `This quote has no ${from} screens. If you meant to add one, configure it and choose "+ Add screen" before switching.`}
+            ? `You have configured a ${from} screen but not added it to the quote. Selecting a product is not the same as adding it — choose "Add ${from} screen to quote" to save it.`
+            : `This quote has no ${from} screens. If you meant to add one, configure it and choose "Add ${from} screen to quote" before switching.`}
         </p>
         <p className="muted">
           {hasUnsavedSelection
@@ -3401,7 +3401,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         </p>
         <div className="step-actions">
           <button className="primary" onClick={() => addScreen()} disabled={busy || !canAddSpecific}>
-            {busy ? (isEditing ? 'Saving…' : 'Pricing…') : isEditing ? 'Save changes' : '+ Add screen'}
+            {busy ? (isEditing ? 'Saving…' : 'Pricing…') : isEditing ? 'Save changes' : 'Add LED screen to quote'}
           </button>
           {/* Save a half-built screen. Only offered while ADDING — an existing screen already has
               "Save changes", which writes to the quote itself. */}
@@ -4114,7 +4114,7 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         </div>
         <div className="step-actions">
           <button className="primary" onClick={save} disabled={busy || lines.length === 0}>
-            {busy ? 'Saving…' : isEditing ? 'Save changes' : '+ Add LCD screen'}
+            {busy ? 'Saving…' : isEditing ? 'Save changes' : 'Add LCD screen to quote'}
           </button>
           {isEditing && (
             <button className="ghost" onClick={() => onCancelEdit?.()} disabled={busy} style={{ marginLeft: 8 }}>
