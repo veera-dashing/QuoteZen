@@ -36,6 +36,11 @@ import {
   type LcdDisplayType,
   type PricedLine,
   type TreeConstraints,
+  matchesModuleType,
+  matchesServiceType,
+  ratioWithin,
+  type ModuleType,
+  type ServiceType,
 } from '@quotezen/calc';
 import { applyMargin, d, mul, round } from '@quotezen/shared';
 import type { LcdScreenInput, LedCandidatePriceInput, LedIntakeInput, LedScreenInput, UpdateLedScreenInput } from '@quotezen/shared';
@@ -171,6 +176,15 @@ export interface ConfigureInput {
    * recorded rather than hidden.
    */
   ignoreClientRatios?: boolean;
+  // ── New-flow screen requirements (feedback 01/12) — all optional; absent → unchanged behaviour ──
+  /** #46 — Front, Rear or Either service. */
+  serviceType?: ServiceType;
+  /** #22 / #34 — Standard (SMD), GOB or COB, chosen by hand. */
+  moduleType?: ModuleType;
+  /** #26 / #50 — false drops builds that need cabinets cut to fit. */
+  allowCutCabinets?: boolean;
+  /** #16 — required aspect ratio (width ÷ height); builds must land within ±3% of it. */
+  requiredRatio?: number;
 }
 
 export const configureForQuote = async (
@@ -199,7 +213,21 @@ export const configureForQuote = async (
     loadOutdoorBrightnessNits(),
     loadLeadTimeBuffer(),
   ]);
-  const cfgProducts: ConfigProduct[] = products.map((p) => ({
+  // New-flow requirements that are properties of the PRODUCT: service type and module type.
+  const wantService = input.serviceType ?? 'either';
+  const wantModule = input.moduleType ?? 'any';
+  const eligible = products.filter(
+    (p) => matchesServiceType(p.serviceAccess, wantService) && matchesModuleType(p, wantModule),
+  );
+  const requirementReasons: string[] = [];
+  if (eligible.length < products.length) {
+    const what = [
+      wantService !== 'either' ? `${wantService} service` : null,
+      wantModule !== 'any' ? `${wantModule.toUpperCase()} modules` : null,
+    ].filter(Boolean).join(' and ');
+    requirementReasons.push(`${products.length - eligible.length} product(s) excluded — not ${what}.`);
+  }
+  const cfgProducts: ConfigProduct[] = eligible.map((p) => ({
     id: p.id.toString(),
     model: p.model,
     vendor: p.vendor,
@@ -277,10 +305,23 @@ export const configureForQuote = async (
       type: c.type,
     }));
 
+  // New-flow requirements that are properties of the BUILD: cut cabinets and the required ratio.
+  let built = ranked.options;
+  if (input.allowCutCabinets === false) {
+    const before = built.length;
+    built = built.filter((o) => !o.cutCabinetSuggested);
+    if (built.length < before) requirementReasons.push(`${before - built.length} option(s) excluded — they need cut cabinets.`);
+  }
+  if (input.requiredRatio && input.requiredRatio > 0) {
+    const before = built.length;
+    built = built.filter((o) => ratioWithin(o.widthMm, o.heightMm, input.requiredRatio!));
+    if (built.length < before) requirementReasons.push(`${before - built.length} option(s) excluded — outside ±3% of the required aspect ratio.`);
+  }
+
   // U2: annotate with tolerance band; drop options beyond the largest band (noting how many).
   const within: ConfigOptionWithBand[] = [];
   let excluded = 0;
-  for (const o of ranked.options) {
+  for (const o of built) {
     const band = bandFor(Number(o.sizeDeltaPct), toleranceBands);
     if (band === null) {
       excluded += 1;
@@ -307,7 +348,7 @@ export const configureForQuote = async (
       confidence: configConfidence(buffered),
     });
   }
-  const reasons = [...ranked.reasons];
+  const reasons = [...ranked.reasons, ...requirementReasons];
   if (excluded > 0) {
     const max = toleranceBands[toleranceBands.length - 1]!;
     reasons.push(`${excluded} option(s) excluded for exceeding the largest size-tolerance band (±${max}%).`);

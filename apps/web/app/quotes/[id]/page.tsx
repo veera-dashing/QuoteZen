@@ -1236,7 +1236,7 @@ const LED_OPTION_TABLES = [
 type LedOptionKey = (typeof LED_OPTION_TABLES)[number]['key'];
 /** Frame + trim are shown in their own "Metalwork" group (with back cover), not with the other options. */
 const METALWORK_KEYS: readonly LedOptionKey[] = ['frameId', 'trimId'];
-/** New flow sections for the other LED options (GOB stays in Screen details). */
+/** New flow sections for the other LED options (GOB is chosen as the Module type in Screen details). */
 const FREIGHT_KEYS: readonly LedOptionKey[] = ['freightOptionId'];
 const INSTALL_KEYS: readonly LedOptionKey[] = ['installMethodId', 'hangingBarId', 'engineeringId', 'accessEquipmentId'];
 const EXTRAS_KEYS: readonly LedOptionKey[] = ['warrantyId', 'serviceHoursId', 'coatingId'];
@@ -1885,6 +1885,10 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   const [sunExposure, setSunExposure] = useState(
     editScreen?.sunExposure ?? (editScreen?.intakeAnswers?.directSunlight === 'Yes' ? 'Direct' : ''),
   );
+  // New-flow screen requirements (feedback 01/12) — filters for the screen finder.
+  const [serviceType, setServiceType] = useState<'either' | 'front' | 'rear'>('either'); // #46
+  const [moduleType, setModuleType] = useState<'any' | 'smd' | 'gob' | 'cob'>('any'); // #22, #34
+  const [allowCut, setAllowCut] = useState(true); // #26, #50
   const [wallSubstrate, setWallSubstrate] = useState(editScreen?.wallSubstrate ?? '');
   const [controllerLocation, setControllerLocation] = useState(editScreen?.controllerLocation ?? '');
   const [spaceAroundScreenMm, setSpaceAroundScreenMm] = useState(editScreen?.spaceAroundScreenMm != null ? String(editScreen.spaceAroundScreenMm) : '');
@@ -2069,19 +2073,34 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   // Feedback #15 — LED has no Orientation field any more: the ratio is read as width:height as listed
   // (16:9 = landscape, 9:16 = portrait — both are in the ratio list), and the stored orientation is
   // worked out from the dimensions on save (see ledOrientation).
-  const recalcDim = (changed: 'w' | 'h', value: string, ratioId = aspectRatioId) => {
-    const ratio = parseRatio(ratios.find((r) => r.id === ratioId)?.ratioLabel);
+  // Feedback #16 — the opening is what was measured: picking the Required aspect ratio no longer
+  // overwrites it. The form shows the current ratio instead, with the nearest larger / smaller size
+  // that hits the required ratio, and the screen finder keeps builds within ±3% of it.
+  const recalcDim = (changed: 'w' | 'h', value: string) => {
     if (changed === 'w') setW(value);
     else setH(value);
-    if (!ratio) return;
-    const n = Number(value);
-    if (!(n > 0)) return;
-    if (changed === 'w') setH(String(Math.round(n * (ratio.h / ratio.w))));
-    else setW(String(Math.round(n * (ratio.w / ratio.h))));
   };
-
-  // Re-run the auto-calc from the current width when the ratio changes.
-  const onRatioChange = (v: string) => { setAspectRatioId(v); recalcDim('w', w, v); };
+  const onRatioChange = (v: string) => setAspectRatioId(v);
+  const RATIO_TOLERANCE = 0.03; // Seen: a ratio doesn't need to be exact — ±3%
+  const reqRatio = parseRatio(ratios.find((r) => r.id === aspectRatioId)?.ratioLabel);
+  const requiredRatio = reqRatio ? reqRatio.w / reqRatio.h : null;
+  const currentRatio = Number(w) > 0 && Number(h) > 0 ? Number(w) / Number(h) : null;
+  const ratioOk = requiredRatio && currentRatio ? Math.abs(currentRatio / requiredRatio - 1) <= RATIO_TOLERANCE + 1e-9 : null;
+  const ratioSuggestions = (() => {
+    if (!requiredRatio || !currentRatio) return null;
+    const keepWidth = { w: Math.round(Number(w)), h: Math.round(Number(w) / requiredRatio) };
+    const keepHeight = { w: Math.round(Number(h) * requiredRatio), h: Math.round(Number(h)) };
+    return keepWidth.w * keepWidth.h >= keepHeight.w * keepHeight.h
+      ? { larger: keepWidth, smaller: keepHeight }
+      : { larger: keepHeight, smaller: keepWidth };
+  })();
+  // New-flow requirements sent to every screen search (best fit, Good/Better/Best and manual).
+  const requirementsBody = () => ({
+    serviceType,
+    moduleType,
+    allowCutCabinets: allowCut,
+    ...(requiredRatio ? { requiredRatio } : {}),
+  });
   // Orientation is no longer asked for an LED screen (feedback #15) — it follows the dimensions.
   const ledOrientation = Number(w) > 0 && Number(h) > 0 ? (Number(w) >= Number(h) ? 'Landscape' : 'Portrait') : orientation;
 
@@ -2101,6 +2120,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     intake: intakeToSend,
     environment: intake.environment ? intake.environment.toLowerCase() : environment ? environment : undefined,
     ...(Number(viewingDistanceM) > 0 ? { viewingDistanceM: Number(viewingDistanceM) } : {}),
+    ...requirementsBody(),
   });
 
   const configure = async () => {
@@ -2171,6 +2191,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
             desiredHeightMm: Number(h),
             allowRotation: rotate,
             ignoreClientRatios,
+            // Requirements still apply to a manual choice — only the questionnaire is ignored.
+            ...requirementsBody(),
           }),
         },
       );
@@ -2630,14 +2652,34 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           </div>
           {/* Feedback #15 — no Orientation on LED (LCD only); it follows width vs height. */}
           <div>
-            <label>Aspect ratio</label>
+            <label title="Builds within ±3% of this ratio are offered">Required aspect ratio</label>
             <SearchSelect
               value={aspectRatioId}
               onChange={onRatioChange}
               allowEmpty
-              placeholder="Select aspect ratio…"
+              placeholder="Any ratio"
               options={ratios.map((r) => ({ value: r.id, label: r.ratioLabel }))}
             />
+            {currentRatio && (
+              <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+                Current ratio {currentRatio.toFixed(2)}
+                {requiredRatio && (ratioOk
+                  ? <span style={{ color: 'var(--ok, #15803d)' }}> — within ±3% ✓</span>
+                  : <span style={{ color: 'var(--warn, #b45309)' }}> — not within ±3% of {requiredRatio.toFixed(2)}</span>)}
+              </p>
+            )}
+            {ratioSuggestions && !ratioOk && (
+              <p style={{ margin: '4px 0 0', fontSize: 12, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button type="button" className="ghost" style={{ fontSize: 12, padding: '2px 8px' }}
+                  onClick={() => { setW(String(ratioSuggestions.larger.w)); setH(String(ratioSuggestions.larger.h)); }}>
+                  Larger: {ratioSuggestions.larger.w}×{ratioSuggestions.larger.h}
+                </button>
+                <button type="button" className="ghost" style={{ fontSize: 12, padding: '2px 8px' }}
+                  onClick={() => { setW(String(ratioSuggestions.smaller.w)); setH(String(ratioSuggestions.smaller.h)); }}>
+                  Smaller: {ratioSuggestions.smaller.w}×{ratioSuggestions.smaller.h}
+                </button>
+              </p>
+            )}
           </div>
           <div>
             <label>Allow rotation</label>
@@ -2649,6 +2691,24 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
             <label title="Sun falling on THIS screen — a shaded wall and a west-facing window in the same job differ">Sun exposure</label>
             <SearchSelect value={sunExposure} onChange={setSunExposure} allowEmpty placeholder="—"
               options={[{ value: 'None', label: 'None' }, { value: 'Indirect', label: 'Indirect' }, { value: 'Direct', label: 'Direct (high brightness needed)' }]} />
+          </div>
+          {/* Feedback #46 — front / rear service is critical to choosing the right screen. */}
+          <div>
+            <label>Service type</label>
+            <SearchSelect value={serviceType} onChange={(v) => setServiceType(v as 'either' | 'front' | 'rear')}
+              options={[{ value: 'either', label: 'Either' }, { value: 'front', label: 'Front' }, { value: 'rear', label: 'Rear' }]} />
+          </div>
+          {/* Feedback #22 / #34 — module type is chosen by hand (GOB is no longer suggested automatically). */}
+          <div>
+            <label>Module type</label>
+            <SearchSelect value={moduleType} onChange={(v) => setModuleType(v as 'any' | 'smd' | 'gob' | 'cob')}
+              options={[{ value: 'any', label: 'Any' }, { value: 'smd', label: 'Standard (SMD)' }, { value: 'gob', label: 'GOB' }, { value: 'cob', label: 'COB' }]} />
+          </div>
+          {/* Feedback #26 / #50 — can the screen include cut cabinets? */}
+          <div>
+            <label>Cut cabinets</label>
+            <SearchSelect value={allowCut ? 'allow' : 'exclude'} onChange={(v) => setAllowCut(v !== 'exclude')}
+              options={[{ value: 'allow', label: 'Allow' }, { value: 'exclude', label: 'Exclude (whole cabinets only)' }]} />
           </div>
           {/* Feedback #17 — "Flatness critical" removed from the form (Seen doesn't use it). The flag only
               fed the PM hand-off; a screen that already has it keeps its stored value on save. */}
@@ -2676,7 +2736,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           )}
         </div>
         <p className="muted" style={{ marginTop: 4 }}>
-          Pick an aspect ratio (16:9 is landscape, 9:16 portrait) and one dimension auto-fills the other (still editable).
+          Enter the measured opening. A required aspect ratio (16:9 landscape, 9:16 portrait) limits the options to builds within ±3% of it.
         </p>
         {/* LED Selection Tree: Guided Product Intake Questionnaire */}
         <div style={{ marginTop: 16, border: '1px solid var(--border, #e2e8f0)', borderRadius: 8, padding: 14, background: 'var(--bg-subtle, rgba(0,0,0,0.02))' }}>
@@ -3035,7 +3095,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
 
             {treeConstraints?.gobRequired && (
               <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--ok, #15803d)', fontWeight: 600 }}>
-                🛡️ GOB (Glass-on-Board) surface protection is automatically flagged for this configuration.
+                🛡️ Your answers suggest GOB (Glass-on-Board) protection — set Module type to GOB if it is needed.
               </p>
             )}
 

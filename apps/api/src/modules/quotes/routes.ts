@@ -108,6 +108,11 @@ const configureSchema = z.object({
   intake: ledIntakeSchema.optional(),
   /** AA2 per-job override: ignore the client's allowed-ratios restriction for this search. */
   ignoreClientRatios: z.boolean().optional(),
+  // New-flow screen requirements (feedback 01/12): service type, module type, cut cabinets, ratio ±3%.
+  serviceType: z.enum(['front', 'rear', 'either']).optional(),
+  moduleType: z.enum(['any', 'smd', 'gob', 'cob']).optional(),
+  allowCutCabinets: z.boolean().optional(),
+  requiredRatio: z.coerce.number().positive().optional(),
 });
 
 // AA3b: LCD Good/Better/Best — optional target size + category filter (all optional → catalogue-wide).
