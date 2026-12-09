@@ -643,6 +643,8 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
   const [locations, setLocations] = useState<Opt[]>([]);
   const [currencies, setCurrencies] = useState<Opt[]>([]);
   const [viewers, setViewers] = useState<Array<{ id: string; name: string; email: string }>>([]);
+  // Feedback #5 — Account Exec is picked from the portal's active users, shown with their role.
+  const [accountExecs, setAccountExecs] = useState<Array<{ id: string; name: string; role: string }>>([]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
@@ -665,7 +667,21 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       setCurrencies(cur);
       setViewers(v);
     });
+    api<Array<{ id: string; name: string; role: string }>>('/users/account-execs')
+      .then(setAccountExecs)
+      .catch(() => setAccountExecs([]));
   }, [canWrite]);
+
+  // Feedback #5 — drop-down options: "Name — Role" for every active user. The quote stores the NAME (the
+  // existing account_exec text column), so a value typed before this, or a user who has since been
+  // deactivated, is kept and shown as its own option instead of being silently cleared.
+  const roleLabel = (r: string) => r.charAt(0).toUpperCase() + r.slice(1);
+  const accountExecOptions = [
+    ...accountExecs.map((u) => ({ value: u.name, label: `${u.name} — ${roleLabel(u.role)}` })),
+    ...(accountExec.trim() && !accountExecs.some((u) => u.name === accountExec)
+      ? [{ value: accountExec, label: `${accountExec} (not a current user)` }]
+      : []),
+  ];
 
   // Lazy-load the clients table definition only when the drawer is first opened: `/admin/_meta`
   // describes every registry table, so there's no reason to pull it on every quote-details view.
@@ -949,7 +965,13 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       <div className="grid3">
         <div>
           <label>Account exec</label>
-          <input value={accountExec} onChange={(e) => { setAccountExec(e.target.value); setDirty(true); }} placeholder="Account exec / owner name" />
+          <SearchSelect
+            value={accountExec}
+            onChange={(v) => { setAccountExec(v); setDirty(true); }}
+            allowEmpty
+            placeholder="Select account exec…"
+            options={accountExecOptions}
+          />
         </div>
         <div>
           <label>Airside / Landside</label>

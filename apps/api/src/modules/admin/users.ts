@@ -78,6 +78,22 @@ export const userRoutes = async (app: FastifyInstance): Promise<void> => {
     }),
   );
 
+  // Feedback #5 — the Account Exec drop-down on a quote lists every ACTIVE portal user with their role
+  // (Seen's answer: "show all the users in the portal along with roles"). Names + roles only, so it is
+  // open to every signed-in role, like /users/viewers (the admin user list stays admin-only).
+  app.get(
+    '/users/account-execs',
+    { preHandler: [app.requireRole('admin', 'director', 'manager', 'sales', 'viewer')] },
+    async () => {
+      const users = await prisma.user.findMany({
+        where: { isActive: true },
+        select: { id: true, name: true, role: { select: { name: true } } },
+        orderBy: { name: 'asc' },
+      });
+      return users.map((u) => ({ id: u.id, name: u.name, role: u.role.name }));
+    },
+  );
+
   // ── Add a user ──
   app.post('/admin/users', adminOnly, async (request, reply) => {
     const data = parse(createUserSchema, request.body);
