@@ -151,7 +151,10 @@ interface Risk { category: 'technical' | 'commercial' | 'delivery'; description:
 interface Audit { id: string; action: string; fieldName: string | null; oldValue: string | null; newValue: string | null; changedAt: string; user?: { name: string } }
 interface QuoteDoc { id: string; originalName: string; mimeType: string; sizeBytes: number; version: number; uploadedBy: { id: string; name: string } | null; createdAt: string }
 
-const STEPS = ['Details', 'Select Screens', 'Licences', 'Review'] as const;
+// New flow (SOP V9): Customer → Job → Screens (choose the screen last) → Licence & Support → Review.
+// Customer and Job are the old Details step split in two; both edit the same quote header.
+const STEPS = ['Customer', 'Job', 'Screens', 'Licence & Support', 'Review'] as const;
+const SCREENS_STEP = 2;
 
 // Feedback #41 / #58 — the whole wizard shares one unsaved-changes guard (see components/UnsavedGuard).
 export default function QuoteWizard() {
@@ -192,8 +195,8 @@ function QuoteWizardInner() {
   const { id } = useParams<{ id: string }>();
   const searchParams = useSearchParams();
   const router = useRouter();
-  // Unified create + edit: `/quotes/new` renders this same wizard with the Details step in CREATE mode
-  // (no separate create page). On first save the Details step navigates to /quotes/:id?step=1.
+  // Unified create + edit: `/quotes/new` renders this same wizard with the Customer step in CREATE mode
+  // (no separate create page). On first save it navigates to /quotes/:id?step=1 (the Job step).
   const isNew = id === 'new';
   const [quote, setQuote] = useState<Quote | null>(null);
   const [step, setStep] = useState(() => (isNew ? 0 : Number(searchParams.get('step')) || 0));
@@ -251,9 +254,9 @@ function QuoteWizardInner() {
   const section = useCurrentSection(headerH + barH + 12, [step, quote?.updatedAt]);
   const screenCount = (quote?.ledScreens.length ?? 0) + (quote?.lcdScreens.length ?? 0);
   const next = () => {
-    // Step 1 is Select Screens. Configuring a screen without adding it saves nothing, and that is
-    // easy to miss — confirm before moving on.
-    if (step === 1 && screenCount === 0) {
+    // Configuring a screen without adding it saves nothing, and that is easy to miss — confirm before
+    // moving on from the Screens step.
+    if (step === SCREENS_STEP && screenCount === 0) {
       unsaved.guard(() => setNoScreensPrompt(true));
       return;
     }
@@ -283,7 +286,7 @@ function QuoteWizardInner() {
         <div className="wizard-bar-row">
           <div className="stepper" style={{ margin: 0 }}>
             {STEPS.map((s, i) => {
-              // In create mode only Details is reachable until the draft exists; later steps are disabled.
+              // In create mode only Customer is reachable until the draft exists; later steps are disabled.
               const locked = isNew && i > 0;
               return (
                 <button
@@ -317,14 +320,15 @@ function QuoteWizardInner() {
 
       {/* In create mode there's no persisted quote yet, so the summary aside isn't shown. */}
       {isNew ? (
-        <>{step === 0 && <DetailsStep quote={quote} onChange={refetch} />}</>
+        <>{step === 0 && <DetailsStep quote={quote} part="customer" onChange={refetch} />}</>
       ) : (
         <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap', alignItems: 'flex-start' }}>
           <div style={{ flex: '1 1 480px', minWidth: 0 }}>
-            {step === 0 && <DetailsStep quote={quote} onChange={refetch} />}
-            {step === 1 && <SelectScreensStep quote={quote!} onChange={refetch} />}
-            {step === 2 && <LicenceStep quote={quote!} onChange={refetch} />}
-            {step === 3 && <ReviewStep quote={quote!} onChange={refetch} />}
+            {step === 0 && <DetailsStep quote={quote} part="customer" onChange={refetch} />}
+            {step === 1 && <DetailsStep quote={quote} part="job" onChange={refetch} />}
+            {step === SCREENS_STEP && <SelectScreensStep quote={quote!} onChange={refetch} />}
+            {step === 3 && <LicenceStep quote={quote!} onChange={refetch} />}
+            {step === 4 && <ReviewStep quote={quote!} onChange={refetch} />}
           </div>
           {summaryOpen && <QuoteSummary quote={quote!} stepIndex={step} onHide={() => toggleSummary(false)} stickyTop={headerH + barH + 8} />}
           {/* When hidden, the restore control is a FIXED floating side-tab pinned to the right edge
@@ -437,15 +441,16 @@ function QuoteSummary({ quote, stepIndex, onHide, stickyTop }: { quote: Quote; s
   const pct = total === 0 ? 0 : Math.round((satisfied / total) * 100);
 
   // Stage-aware emphasis: which section gets the accent border for the current step.
-  //  0 Details → Completeness · 1 Select Screens → Screens + Stats
-  //  2 Licences → Totals · 3 Review → Totals + Discount
+  //  0 Customer, 1 Job → Completeness · 2 Screens → Screens + Stats
+  //  3 Licence & Support → Totals · 4 Review → Totals + Discount
   // Discount follows its control: it is set in the Review step, against the final figure.
   const emph = (section: 'stats' | 'screens' | 'discount' | 'completeness' | 'totals'): boolean => {
     switch (stepIndex) {
-      case 0: return section === 'completeness';
-      case 1: return section === 'screens' || section === 'stats';
-      case 2: return section === 'totals';
-      case 3: return section === 'totals' || section === 'discount';
+      case 0:
+      case 1: return section === 'completeness';
+      case SCREENS_STEP: return section === 'screens' || section === 'stats';
+      case 3: return section === 'totals';
+      case 4: return section === 'totals' || section === 'discount';
       default: return false;
     }
   };
@@ -585,9 +590,16 @@ function QuoteSummary({ quote, stepIndex, onHide, stickyTop }: { quote: Quote; s
   );
 }
 
-function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () => Promise<void> }) {
+/**
+ * The quote header, shown as two wizard steps (new flow): `customer` (job reference, client, Account
+ * Exec, currency, sharing) and `job` (location, site, dates, notes, site context, commercial). Both
+ * parts share this one component, so there is a single save / auto-save / conflict path, and every
+ * save still sends the whole header (a part only hides the other part's fields, never clears them).
+ */
+function DetailsStep({ quote, part, onChange }: { quote: Quote | null; part: 'customer' | 'job'; onChange: () => Promise<void> }) {
   // Dual mode: `quote === null` → CREATE (no separate /quotes/new page); else EDIT the existing quote.
   const isNew = quote === null;
+  const isCustomer = part === 'customer';
   const router = useRouter();
   const canWrite = getRole() !== 'viewer';
   const [jobReference, setJobReference] = useState(quote?.jobReference ?? '');
@@ -771,7 +783,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
     };
     try {
       if (isNew) {
-        // CREATE the draft, then continue straight to Select Screens (Details is shown only once).
+        // CREATE the draft from the Customer step, then continue to the Job step.
         // createQuoteSchema treats these fields as optional (not nullable), so drop null/empty values.
         const createBody = Object.fromEntries(
           Object.entries(body).filter(([, v]) => v !== null && !(Array.isArray(v) && v.length === 0)),
@@ -856,12 +868,23 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
   if (!canWrite && quote) {
     return (
       <div className="card">
-        <p className="muted">Quote header (read-only).</p>
+        <p className="muted">{isCustomer ? 'Customer details' : 'Job details'} (read-only).</p>
+        {isCustomer ? (<>
         <div className="grid3">
           <div><label>Job reference</label><input value={quote.jobReference} readOnly /></div>
           <div><label>Status</label><input value={quote.status} readOnly /></div>
           <div><label>Currency</label><input value={quote.currency?.code ?? ''} readOnly /></div>
+          <div><label>Account exec</label><input value={quote.accountExec ?? ''} readOnly /></div>
         </div>
+        <div style={{ marginTop: 12 }}>
+          <label>Shared with viewers</label>
+          <div>
+            {quote.viewers && quote.viewers.length > 0
+              ? quote.viewers.map((v) => <span key={v.user.id} className="pill" style={{ marginRight: 6 }}>{v.user.name}</span>)
+              : <span className="muted">Not shared with any viewers.</span>}
+          </div>
+        </div>
+        </>) : (<>
         <h4 style={{ margin: '16px 0 4px' }} data-section="Project information">Project information</h4>
         <div className="grid3">
           <div><label>Install start date</label><input value={quote.requestedShippingDate ? quote.requestedShippingDate.slice(0, 10) : ''} readOnly /></div>
@@ -876,17 +899,9 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
         </div>
         <h4 style={{ margin: '16px 0 4px' }} data-section="Site context">Site context</h4>
         <div className="grid3">
-          <div><label>Account exec</label><input value={quote.accountExec ?? ''} readOnly /></div>
           <div><label>Airside / Landside</label><input value={quote.airsideLandside ?? ''} readOnly /></div>
         </div>
-        <div style={{ marginTop: 12 }}>
-          <label>Shared with viewers</label>
-          <div>
-            {quote.viewers && quote.viewers.length > 0
-              ? quote.viewers.map((v) => <span key={v.user.id} className="pill" style={{ marginRight: 6 }}>{v.user.name}</span>)
-              : <span className="muted">Not shared with any viewers.</span>}
-          </div>
-        </div>
+        </>)}
       </div>
     );
   }
@@ -894,7 +909,9 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
   return (
     <div className="card">
       <div className="topbar">
-        <h3 style={{ margin: 0 }} data-section="Quote details">Quote details</h3>
+        <h3 style={{ margin: 0 }} data-section={isCustomer ? 'Customer details' : 'Job details'}>
+          {isCustomer ? 'Customer details' : 'Job details'}
+        </h3>
         <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           {autoStatus === 'saving' && <span className="muted">Saving…</span>}
           {autoStatus === 'saved' && (
@@ -903,6 +920,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
           {!isNew && <span className="muted" title="Optimistic-locking token; bumped on every change">v{quote!.lockVersion}</span>}
         </span>
       </div>
+      {isCustomer && (<>
       <div className="grid3">
         <div><label>Job reference</label><input value={jobReference} onChange={(e) => { setJobReference(e.target.value); setDirty(true); }} /></div>
         <div>
@@ -921,13 +939,13 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
           {clientMetaErr && <div className="error">{clientMetaErr}</div>}
         </div>
         <div>
-          <label>Location <span style={{ color: 'var(--danger, #dc2626)' }}>*</span></label>
+          <label>Account exec</label>
           <SearchSelect
-            value={locationId}
-            onChange={(v) => { setLocationId(v); setDirty(true); }}
+            value={accountExec}
+            onChange={(v) => { setAccountExec(v); setDirty(true); }}
             allowEmpty
-            placeholder="Select location…"
-            options={locations.map((l) => ({ value: l.id, label: l.name ?? '' }))}
+            placeholder="Select account exec…"
+            options={accountExecOptions}
           />
         </div>
         <div>
@@ -940,10 +958,33 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
         </div>
         <div><label>Status</label><input value={quote?.status ?? 'draft'} readOnly /></div>
       </div>
+      {viewers.length > 0 && (
+        <div style={{ marginTop: 12 }}>
+          <label>Share with viewers (read-only access)</label>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+            {viewers.map((v) => (
+              <label key={v.id} style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text)', cursor: 'pointer' }}>
+                <input type="checkbox" checked={selectedViewers.has(v.id)} onChange={() => toggleViewer(v.id)} style={{ width: 'auto' }} />
+                {v.name}
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+      </>)}
 
-      <h4 style={{ margin: '18px 0 4px' }} data-section="Project information">Project information</h4>
-      <p className="muted" style={{ marginTop: 0 }}>Quote-level site &amp; commercial details.</p>
+      {!isCustomer && (<>
       <div className="grid3">
+        <div>
+          <label>Location <span style={{ color: 'var(--danger, #dc2626)' }}>*</span></label>
+          <SearchSelect
+            value={locationId}
+            onChange={(v) => { setLocationId(v); setDirty(true); }}
+            allowEmpty
+            placeholder="Select location…"
+            options={locations.map((l) => ({ value: l.id, label: l.name ?? '' }))}
+          />
+        </div>
         <div>
           {/* Label only — the column/field stays `requestedShippingDate`. Renaming the storage is a
               separate migration, and a CRM autofill source for this date is not built yet. */}
@@ -973,16 +1014,6 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       <h4 style={{ margin: '18px 0 4px' }} data-section="Site context">Site context</h4>
       <p className="muted" style={{ marginTop: 0 }}>Intake / site-prep details captured for the install location.</p>
       <div className="grid3">
-        <div>
-          <label>Account exec</label>
-          <SearchSelect
-            value={accountExec}
-            onChange={(v) => { setAccountExec(v); setDirty(true); }}
-            allowEmpty
-            placeholder="Select account exec…"
-            options={accountExecOptions}
-          />
-        </div>
         <div>
           <label>Airside / Landside</label>
           <SearchSelect
@@ -1056,20 +1087,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       </div>
       {/* Feedback #12 — "Needs solutions engineer" is hidden: Seen decides that from the quote check.
           The stored value is still sent back unchanged on save, so existing quotes keep it. */}
-
-      {viewers.length > 0 && (
-        <div style={{ marginTop: 12 }}>
-          <label>Share with viewers (read-only access)</label>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-            {viewers.map((v) => (
-              <label key={v.id} style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text)', cursor: 'pointer' }}>
-                <input type="checkbox" checked={selectedViewers.has(v.id)} onChange={() => toggleViewer(v.id)} style={{ width: 'auto' }} />
-                {v.name}
-              </label>
-            ))}
-          </div>
-        </div>
-      )}
+      </>)}
 
       {conflict && (
         <div className="error" style={{ marginTop: 12 }}>
@@ -1096,11 +1114,9 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
         )}
         {/* Advisory, not a blocker: these are needed to APPROVE the quote, and the work saves without
             them. Deliberately not danger-red — nothing here is stopping the user. */}
-        {jobReference && detailsIncomplete && (
+        {jobReference && detailsIncomplete && (isCustomer ? !clientId : !locationId) && (
           <span className="muted" style={{ alignSelf: 'center' }}>
-            Still to add before approval:{' '}
-            {!clientId && !locationId ? 'client and location' : !clientId ? 'client' : 'location'}. You can save now and
-            finish later.
+            Still to add before approval: {isCustomer ? 'client' : 'location'}. You can save now and finish later.
           </span>
         )}
       </div>
@@ -5137,7 +5153,7 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
       )}
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }} data-section="Select Screens">Select Screens</h3>
+          <h3 style={{ margin: 0 }} data-section="Screens">Screens</h3>
           <div style={{ display: 'flex', gap: 8 }}>
             {canWrite && !editing && (
               <>
