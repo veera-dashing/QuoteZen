@@ -1236,6 +1236,10 @@ const LED_OPTION_TABLES = [
 type LedOptionKey = (typeof LED_OPTION_TABLES)[number]['key'];
 /** Frame + trim are shown in their own "Metalwork" group (with back cover), not with the other options. */
 const METALWORK_KEYS: readonly LedOptionKey[] = ['frameId', 'trimId'];
+/** New flow sections for the other LED options (GOB stays in Screen details). */
+const FREIGHT_KEYS: readonly LedOptionKey[] = ['freightOptionId'];
+const INSTALL_KEYS: readonly LedOptionKey[] = ['installMethodId', 'hangingBarId', 'engineeringId', 'accessEquipmentId'];
+const EXTRAS_KEYS: readonly LedOptionKey[] = ['warrantyId', 'serviceHoursId', 'coatingId'];
 
 /**
  * Metalwork — frame, trim and back cover together (feedback 01/12). Pricing is unchanged: the frame
@@ -2442,6 +2446,69 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     });
   });
 
+  // One LED option picker (freight, install, warranty, …) — shared by the Freight, Installation and
+  // Extras sections of the new flow. Protective coating is a yes/no; the rest are catalogue pickers.
+  const optionField = (t: (typeof LED_OPTION_TABLES)[number]) => (
+    t.key === 'coatingId' ? (
+      // Protective coating is a yes/no on the screen, defaulted from the client's standing
+      // requirement. It still writes the catalogue FK, so pricing is unchanged.
+      <div key={t.key}>
+        <label title={`${PROTECTIVE_COATING} — priced per m² from the coating catalogue`}>
+          Protective coating
+        </label>
+        <input
+          type="checkbox"
+          checked={selectedGobIncluded || (!selectedIsCob && !!selectedOpts.coatingId)}
+          disabled={selectedIsCob || selectedGobIncluded}
+          onChange={(e) => {
+            const row = protectiveCoatingRow(optionRows.coatingId);
+            setSelectedOpts((p) => ({ ...p, coatingId: e.target.checked && row ? String(row.id) : '' }));
+          }}
+          style={{ width: 'auto' }}
+        />
+        {selectedGobIncluded ? (
+          <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+            Included — this product&apos;s price already includes GOB protective coating.
+          </p>
+        ) : selectedIsCob ? (
+          <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+            Not needed — this is a COB panel, already resin-sealed.
+          </p>
+        ) : (
+          clientWantsCoating && (
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+              This client always wants protective coating.
+            </p>
+          )
+        )}
+      </div>
+    ) : (
+    <div key={t.key}>
+      <label>{t.label}</label>
+      <SearchSelect
+        value={selectedOpts[t.key]}
+        onChange={(v) => setSelectedOpts((p) => ({ ...p, [t.key]: v }))}
+        allowEmpty
+        placeholder={`Select ${t.label.toLowerCase()}…`}
+        options={(optionRows[t.key] ?? []).map((o) => ({ value: o.id, label: o.name ?? o.model ?? '' }))}
+      />
+      {/* Say which freight this client expects, and be explicit when no option matches it —
+          otherwise a preference like "Road" looks as though it was simply ignored. */}
+      {t.key === 'freightOptionId' && preferredFreight?.value && (
+        <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+          Client prefers <b>{preferredFreight.value}</b>
+          {preferredFreight.source === 'tier' ? ' (from client tier)' : ' (set on the client)'}
+          {matchFreightOption(preferredFreight.value, optionRows.freightOptionId)
+            ? '. Pre-selected — change it if this job differs.'
+            : ' — no freight option matches that, so none was pre-selected.'}
+        </p>
+      )}
+    </div>
+    )
+  );
+  const optionFields = (keys: readonly LedOptionKey[]) =>
+    LED_OPTION_TABLES.filter((t) => keys.includes(t.key)).map(optionField);
+
   return (
     <div onPointerDownCapture={formDirty.markInteraction} onKeyDownCapture={formDirty.markInteraction}>
       {/* V4: editing an existing LED screen — banner + Cancel. */}
@@ -2471,28 +2538,9 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       )}
       {/* U8: read-only cabinet preview for the option the user clicked "Preview" on. */}
       {preview && <PreviewModal option={preview} onClose={() => setPreview(null)} />}
-      {/* Screen-selection accordion: collapses to a compact summary once a product is selected. */}
-      {!accordionOpen && productId ? (
-        <div className="card">
-          <div className="list-row" style={{ alignItems: 'center' }}>
-            <div>
-              <span className="pill" style={{ marginRight: 6 }}>Selected</span>
-              <b>{selectedModel || `Product ${productId}`}</b>{rotate ? ' (rot)' : ''}{' '}
-              <span className="muted">
-                · {w}×{h}mm
-                {(ledOrientation || selectedRatioLabel) ? ` · ${[ledOrientation, selectedRatioLabel].filter(Boolean).join(' ')}` : ''}
-              </span>
-            </div>
-            <button className="ghost" onClick={() => setAccordionOpen(true)}>Expand / change</button>
-          </div>
-        </div>
-      ) : (
       <div className="card">
-        <div className="list-row" style={{ alignItems: 'center' }}>
-          <h3 style={{ margin: 0 }} data-section="Screen selection">Screen selection</h3>
-          {productId && <button className="ghost" onClick={() => setAccordionOpen(false)}>Collapse</button>}
-        </div>
-        <p className="muted">Enter the full screen details — opening size and aspect ratio — then the engine ranks every LED product that fits. Pick one to attach components &amp; services below.</p>
+        <h3 style={{ marginTop: 0 }} data-section="Screen details">Screen details</h3>
+        <p className="muted">Start with what the site needs — size, aspect ratio and the questions below. Then freight, metalwork, installation and extras. The screen itself is chosen last.</p>
         <div className="grid3">
           <div><label>Screen name</label><input value={name} onChange={(e) => setName(e.target.value)} /></div>
           <div>
@@ -2625,21 +2673,6 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
               {/* Indoor Questions */}
               {intake.environment === 'Indoor' && (
                 <div className="grid3" style={{ gap: '10px 14px' }}>
-                  <div>
-                    <label style={{ fontSize: 12 }}>Priority / Budget Tier</label>
-                    <SearchSelect
-                      value={intake.priority || 'Value'}
-                      onChange={(v) => setIntake((p) => ({ ...p, priority: v as any }))}
-                      options={[
-                        { value: 'Value', label: 'Value (Budget-conscious)' },
-                        { value: 'Quality', label: 'Quality (High reliability)' },
-                        { value: 'High End', label: 'High End (Flagship)' },
-                        { value: 'Performance', label: 'Performance' },
-                        { value: 'Best Value', label: 'Best Value' },
-                      ]}
-                    />
-                  </div>
-
                   <div>
                     <label style={{ fontSize: 12 }}>Intended Use</label>
                     <SearchSelect
@@ -2785,18 +2818,6 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
               {/* Outdoor Questions */}
               {intake.environment === 'Outdoor' && (
                 <div className="grid3" style={{ gap: '10px 14px' }}>
-                  <div>
-                    <label style={{ fontSize: 12 }}>Priority / Budget Tier</label>
-                    <SearchSelect
-                      value={intake.priority || 'Value'}
-                      onChange={(v) => setIntake((p) => ({ ...p, priority: v as any }))}
-                      options={[
-                        { value: 'Value', label: 'Value (Budget-conscious)' },
-                        { value: 'Quality', label: 'Quality (High reliability)' },
-                      ]}
-                    />
-                  </div>
-
                   <div>
                     <label style={{ fontSize: 12 }}>Outdoor Location &amp; Service</label>
                     <SearchSelect
@@ -2970,7 +2991,192 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           </div>
         )}
 
-        {err && <div className="error" style={{ marginTop: 12 }}>{err}</div>}
+      </div>
+      {/* New flow (SOP V9) — every requirement first, section by section; the screen is chosen last. */}
+      <div className="card">
+        <h3 style={{ marginTop: 0 }} data-section="Freight">Freight</h3>
+        <div className="grid3">{optionFields(FREIGHT_KEYS)}</div>
+        <h4 style={{ margin: '16px 0 4px' }} data-section="Metalwork">Metalwork</h4>
+        <MetalworkFields
+          frameId={selectedOpts.frameId} trimId={selectedOpts.trimId} backCover={backCover}
+          frames={optionRows.frameId ?? []} trims={optionRows.trimId ?? []}
+          onFrame={(v) => setSelectedOpts((p) => ({ ...p, frameId: v }))}
+          onTrim={(v) => setSelectedOpts((p) => ({ ...p, trimId: v }))}
+          onBackCover={setBackCover}
+        />
+        <h4 style={{ margin: '16px 0 4px' }} data-section="Installation">Installation</h4>
+        <div className="grid3">
+          {optionFields(INSTALL_KEYS)}
+          {/* Install labour hours. The computed estimate is used unless a number is typed here — it
+              drives the "Install, labour & freight" line, so it is set beside the install pickers. */}
+          <div>
+            <label>Install labour (hours)</label>
+            <input
+              type="number"
+              min={0}
+              step="0.5"
+              value={labourHoursOverride}
+              onChange={(e) => { setLabourHoursOverride(e.target.value); setHoursMode('manual'); }}
+              placeholder="auto"
+            />
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+              {hoursMode === 'manual' ? (
+                <>
+                  Set manually.{' '}
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => { setHoursMode('auto'); setLabourHoursOverride(computedHours); }}
+                    style={{ padding: 0, fontSize: 12, color: 'var(--accent)' }}
+                  >
+                    Reset to estimate
+                  </button>
+                </>
+              ) : computedHours ? (
+                'Estimated from size, cabinets, frame and hanging — edit to override.'
+              ) : (
+                'Leave blank to estimate from size, cabinets, frame and hanging.'
+              )}
+            </p>
+          </div>
+        </div>
+        <h4 style={{ margin: '16px 0 4px' }} data-section="Extras">Extras</h4>
+        <p className="muted" style={{ marginTop: 0 }}>
+          Controller, media player and peripherals — add as many as needed; each is priced with the screen.
+          The controller is picked automatically from the pixel count when you choose the screen; change or
+          remove it here if you need something else.
+        </p>
+        {/* Over-capacity builds get no automatic pick — say why, and what is needed instead. */}
+        {controllerNote && (
+          <p
+            className="muted"
+            style={{ marginTop: 0, padding: '6px 10px', borderRadius: 6, border: '1px solid #f59e0b', background: 'rgba(245,158,11,0.10)', color: '#f59e0b' }}
+          >
+            ⚠ {controllerNote}
+          </p>
+        )}
+        <div className="grid3">
+          <div>
+            <label>Type</label>
+            <SearchSelect
+              value={draftType}
+              onChange={(v) => { setDraftType(v as LedComponentType); setDraftItem(''); }}
+              options={LED_COMPONENT_TABLES.map((t) => ({ value: t.componentType, label: t.label }))}
+            />
+          </div>
+          <div>
+            <label>Item</label>
+            <SearchSelect
+              value={draftItem}
+              onChange={setDraftItem}
+              allowEmpty
+              placeholder="Search items…"
+              options={(componentRows[draftType] ?? []).map((o) => ({ value: o.id, label: o.model ?? o.name ?? '' }))}
+            />
+          </div>
+          <div>
+            <label>Qty</label>
+            <input type="number" min={1} value={draftQty} onChange={(e) => setDraftQty(e.target.value)} />
+          </div>
+        </div>
+        <div className="step-actions">
+          <button className="ghost" onClick={addComponent} disabled={!draftItem}>+ Add component</button>
+        </div>
+        {components.length > 0 && (
+          <div style={{ marginTop: 8 }}>
+            {components.map((c, i) => {
+              const def = LED_COMPONENT_TABLES.find((t) => t.componentType === c.componentType)!;
+              const item = (componentRows[c.componentType] ?? []).find((o) => o.id === c.itemId);
+              return (
+                <div className="list-row" key={i}>
+                  <span>
+                    <span className="pill" style={{ marginRight: 6 }}>{def.label}</span>
+                    {item?.model ?? item?.name ?? c.itemId} <span className="muted">× {c.qty}</span>
+                  </span>
+                  <button className="danger" onClick={() => removeComponent(i)}>Remove</button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* One controller for every unit of this row. Only meaningful at qty > 1, which is why the
+            hint spells out what it will charge. */}
+        <div className="grid3">
+          <div>
+            <label title="Charge the controller once for this row instead of once per screen">
+              Shared controller
+            </label>
+            <input
+              type="checkbox"
+              checked={sharedController}
+              onChange={(e) => setSharedController(e.target.checked)}
+              style={{ width: 'auto' }}
+            />
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+              {sharedController
+                ? 'One controller drives all screens on this row — charged once.'
+                : 'Each screen on this row gets its own controller.'}
+            </p>
+          </div>
+        </div>
+        <div className="grid3">{optionFields(EXTRAS_KEYS)}</div>
+        <h4 style={{ margin: '14px 0 4px' }} data-section="Housing & descriptions">Housing &amp; descriptions</h4>
+        <div className="grid3">
+          <div>
+            <label>Recess depth (mm)</label>
+            <input type="number" min={0} value={recessDepthMm} onChange={(e) => setRecessDepthMm(e.target.value)} placeholder="optional" />
+          </div>
+          <div>
+            <label title="What THIS screen mounts to — drives the fixing method">Wall substrate</label>
+            <input value={wallSubstrate} onChange={(e) => setWallSubstrate(e.target.value)} placeholder="e.g. plasterboard, brick, concrete" />
+          </div>
+          <div>
+            <label title="Where THIS screen's controller / media player lives">Controller / media-player location</label>
+            <input value={controllerLocation} onChange={(e) => setControllerLocation(e.target.value)} placeholder="e.g. comms room, behind screen" />
+          </div>
+          <div>
+            <label title="Clearance around THIS screen — determines whether an articulated bracket is needed">Space around screen (mm)</label>
+            <input type="number" min={0} value={spaceAroundScreenMm} onChange={(e) => setSpaceAroundScreenMm(e.target.value)} placeholder="e.g. 50" />
+          </div>
+          <div>
+            <label>Shared-device ratio (players)</label>
+            <input type="number" min={0} value={sharedDevicePlayers} onChange={(e) => setSharedDevicePlayers(e.target.value)} placeholder="e.g. 1" />
+          </div>
+          <div>
+            <label>… per (screens)</label>
+            <input type="number" min={0} value={sharedDeviceScreens} onChange={(e) => setSharedDeviceScreens(e.target.value)} placeholder="e.g. 4" />
+          </div>
+          <div>
+            <label>Frame / housing description</label>
+            <input value={frameNote} onChange={(e) => setFrameNote(e.target.value)} placeholder="optional" />
+          </div>
+          <div>
+            <label>Service description suffix</label>
+            <input value={serviceDescriptionSuffix} onChange={(e) => setServiceDescriptionSuffix(e.target.value)} placeholder="optional" />
+          </div>
+        </div>
+
+      </div>
+      <div className="card">
+        <div className="list-row" style={{ alignItems: 'center' }}>
+          <h3 style={{ margin: 0 }} data-section="Choose the screen">Choose the screen</h3>
+          {productId && accordionOpen && <button className="ghost" onClick={() => setAccordionOpen(false)}>Collapse</button>}
+        </div>
+        <p className="muted">Find the LED products that fit everything above, then pick one.</p>
+        {!accordionOpen && productId ? (
+          <div className="list-row" style={{ alignItems: 'center' }}>
+            <div>
+              <span className="pill" style={{ marginRight: 6 }}>Selected</span>
+              <b>{selectedModel || `Product ${productId}`}</b>{rotate ? ' (rot)' : ''}{' '}
+              <span className="muted">
+                · {w}×{h}mm
+                {(ledOrientation || selectedRatioLabel) ? ` · ${[ledOrientation, selectedRatioLabel].filter(Boolean).join(' ')}` : ''}
+              </span>
+            </div>
+            <button className="ghost" onClick={() => setAccordionOpen(true)}>Change screen</button>
+          </div>
+        ) : (<>
         <div className="step-actions">
           <button
             className={activeView === 'bestfit' ? 'primary' : ''}
@@ -3377,241 +3583,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         </div>
         );
       })()}
-      </div>
-      )}
-
-      {/* Merged details form — only once a product is selected via the accordion. */}
-      {productId && (
-      <div className="card">
-        <h3 style={{ marginTop: 0 }} data-section="Screen details">Screen details</h3>
-        <p className="muted">
-          Components and options &amp; services for <b>{selectedModel || `product ${productId}`}</b>
-          {rotate ? ' (rotated)' : ''} · {w}×{h}mm{(orientation || selectedRatioLabel) ? ` · ${[orientation, selectedRatioLabel].filter(Boolean).join(' ')}` : ''}.
-          Panel &amp; geometry are set above; edit them via <b>Expand / change</b>. All sent in one go when you add the screen.
-        </p>
-
-        <h4 style={{ margin: '16px 0 4px' }} data-section="Components">Components</h4>
-        <p className="muted" style={{ marginTop: 0 }}>
-          Attach controllers, mediaplayers and peripherals — add as many as needed; each is priced with the screen.
-          The controller is chosen automatically from the build's pixel count when you select a product; change or
-          remove it here if you need something else.
-        </p>
-        {/* Over-capacity builds get no automatic pick — say why, and what is needed instead. */}
-        {controllerNote && (
-          <p
-            className="muted"
-            style={{ marginTop: 0, padding: '6px 10px', borderRadius: 6, border: '1px solid #f59e0b', background: 'rgba(245,158,11,0.10)', color: '#f59e0b' }}
-          >
-            ⚠ {controllerNote}
-          </p>
-        )}
-        <div className="grid3">
-          <div>
-            <label>Type</label>
-            <SearchSelect
-              value={draftType}
-              onChange={(v) => { setDraftType(v as LedComponentType); setDraftItem(''); }}
-              options={LED_COMPONENT_TABLES.map((t) => ({ value: t.componentType, label: t.label }))}
-            />
-          </div>
-          <div>
-            <label>Item</label>
-            <SearchSelect
-              value={draftItem}
-              onChange={setDraftItem}
-              allowEmpty
-              placeholder="Search items…"
-              options={(componentRows[draftType] ?? []).map((o) => ({ value: o.id, label: o.model ?? o.name ?? '' }))}
-            />
-          </div>
-          <div>
-            <label>Qty</label>
-            <input type="number" min={1} value={draftQty} onChange={(e) => setDraftQty(e.target.value)} />
-          </div>
-        </div>
-        <div className="step-actions">
-          <button className="ghost" onClick={addComponent} disabled={!draftItem}>+ Add component</button>
-        </div>
-        {components.length > 0 && (
-          <div style={{ marginTop: 8 }}>
-            {components.map((c, i) => {
-              const def = LED_COMPONENT_TABLES.find((t) => t.componentType === c.componentType)!;
-              const item = (componentRows[c.componentType] ?? []).find((o) => o.id === c.itemId);
-              return (
-                <div className="list-row" key={i}>
-                  <span>
-                    <span className="pill" style={{ marginRight: 6 }}>{def.label}</span>
-                    {item?.model ?? item?.name ?? c.itemId} <span className="muted">× {c.qty}</span>
-                  </span>
-                  <button className="danger" onClick={() => removeComponent(i)}>Remove</button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* One controller for every unit of this row. Only meaningful at qty > 1, which is why the
-            hint spells out what it will charge. */}
-        <div className="grid3">
-          <div>
-            <label title="Charge the controller once for this row instead of once per screen">
-              Shared controller
-            </label>
-            <input
-              type="checkbox"
-              checked={sharedController}
-              onChange={(e) => setSharedController(e.target.checked)}
-              style={{ width: 'auto' }}
-            />
-            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-              {sharedController
-                ? 'One controller drives all screens on this row — charged once.'
-                : 'Each screen on this row gets its own controller.'}
-            </p>
-          </div>
-        </div>
-        <h4 style={{ margin: '16px 0 4px' }} data-section="Metalwork">Metalwork</h4>
-        <MetalworkFields
-          frameId={selectedOpts.frameId} trimId={selectedOpts.trimId} backCover={backCover}
-          frames={optionRows.frameId ?? []} trims={optionRows.trimId ?? []}
-          onFrame={(v) => setSelectedOpts((p) => ({ ...p, frameId: v }))}
-          onTrim={(v) => setSelectedOpts((p) => ({ ...p, trimId: v }))}
-          onBackCover={setBackCover}
-        />
-        <h4 style={{ margin: '16px 0 4px' }} data-section="Options & services">Options &amp; services</h4>
-        <p className="muted" style={{ marginTop: 0 }}>
-          Install, freight, warranty and more — all optional; each is priced with the screen.
-          {selectedOpts.gobId && ' GOB is set in the Environment & suitability section above.'}
-        </p>
-        <div className="grid3">
-          {/* GOB is its own up-front control in the first section (single source: selectedOpts.gobId). */}
-          {LED_OPTION_TABLES.filter((t) => t.key !== 'gobId' && !METALWORK_KEYS.includes(t.key)).map((t) => (
-            t.key === 'coatingId' ? (
-              // Protective coating is a yes/no on the screen, defaulted from the client's standing
-              // requirement. It still writes the catalogue FK, so pricing is unchanged.
-              <div key={t.key}>
-                <label title={`${PROTECTIVE_COATING} — priced per m² from the coating catalogue`}>
-                  Protective coating
-                </label>
-                <input
-                  type="checkbox"
-                  checked={selectedGobIncluded || (!selectedIsCob && !!selectedOpts.coatingId)}
-                  disabled={selectedIsCob || selectedGobIncluded}
-                  onChange={(e) => {
-                    const row = protectiveCoatingRow(optionRows.coatingId);
-                    setSelectedOpts((p) => ({ ...p, coatingId: e.target.checked && row ? String(row.id) : '' }));
-                  }}
-                  style={{ width: 'auto' }}
-                />
-                {selectedGobIncluded ? (
-                  <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-                    Included — this product&apos;s price already includes GOB protective coating.
-                  </p>
-                ) : selectedIsCob ? (
-                  <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-                    Not needed — this is a COB panel, already resin-sealed.
-                  </p>
-                ) : (
-                  clientWantsCoating && (
-                    <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-                      This client always wants protective coating.
-                    </p>
-                  )
-                )}
-              </div>
-            ) : (
-            <div key={t.key}>
-              <label>{t.label}</label>
-              <SearchSelect
-                value={selectedOpts[t.key]}
-                onChange={(v) => setSelectedOpts((p) => ({ ...p, [t.key]: v }))}
-                allowEmpty
-                placeholder={`Select ${t.label.toLowerCase()}…`}
-                options={(optionRows[t.key] ?? []).map((o) => ({ value: o.id, label: o.name ?? o.model ?? '' }))}
-              />
-              {/* Say which freight this client expects, and be explicit when no option matches it —
-                  otherwise a preference like "Road" looks as though it was simply ignored. */}
-              {t.key === 'freightOptionId' && preferredFreight?.value && (
-                <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-                  Client prefers <b>{preferredFreight.value}</b>
-                  {preferredFreight.source === 'tier' ? ' (from client tier)' : ' (set on the client)'}
-                  {matchFreightOption(preferredFreight.value, optionRows.freightOptionId)
-                    ? '. Pre-selected — change it if this job differs.'
-                    : ' — no freight option matches that, so none was pre-selected.'}
-                </p>
-              )}
-            </div>
-            )
-          ))}
-          {/* Install labour hours. The computed estimate is used unless a number is typed here — it
-              drives the "Install, labour & freight" line, so it is set beside the install pickers. */}
-          <div>
-            <label>Install labour (hours)</label>
-            <input
-              type="number"
-              min={0}
-              step="0.5"
-              value={labourHoursOverride}
-              onChange={(e) => { setLabourHoursOverride(e.target.value); setHoursMode('manual'); }}
-              placeholder="auto"
-            />
-            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-              {hoursMode === 'manual' ? (
-                <>
-                  Set manually.{' '}
-                  <button
-                    type="button"
-                    className="ghost"
-                    onClick={() => { setHoursMode('auto'); setLabourHoursOverride(computedHours); }}
-                    style={{ padding: 0, fontSize: 12, color: 'var(--accent)' }}
-                  >
-                    Reset to estimate
-                  </button>
-                </>
-              ) : computedHours ? (
-                'Estimated from size, cabinets, frame and hanging — edit to override.'
-              ) : (
-                'Leave blank to estimate from size, cabinets, frame and hanging.'
-              )}
-            </p>
-          </div>
-        </div>
-        <h4 style={{ margin: '14px 0 4px' }} data-section="Housing & descriptions">Housing &amp; descriptions</h4>
-        <div className="grid3">
-          <div>
-            <label>Recess depth (mm)</label>
-            <input type="number" min={0} value={recessDepthMm} onChange={(e) => setRecessDepthMm(e.target.value)} placeholder="optional" />
-          </div>
-          <div>
-            <label title="What THIS screen mounts to — drives the fixing method">Wall substrate</label>
-            <input value={wallSubstrate} onChange={(e) => setWallSubstrate(e.target.value)} placeholder="e.g. plasterboard, brick, concrete" />
-          </div>
-          <div>
-            <label title="Where THIS screen's controller / media player lives">Controller / media-player location</label>
-            <input value={controllerLocation} onChange={(e) => setControllerLocation(e.target.value)} placeholder="e.g. comms room, behind screen" />
-          </div>
-          <div>
-            <label title="Clearance around THIS screen — determines whether an articulated bracket is needed">Space around screen (mm)</label>
-            <input type="number" min={0} value={spaceAroundScreenMm} onChange={(e) => setSpaceAroundScreenMm(e.target.value)} placeholder="e.g. 50" />
-          </div>
-          <div>
-            <label>Shared-device ratio (players)</label>
-            <input type="number" min={0} value={sharedDevicePlayers} onChange={(e) => setSharedDevicePlayers(e.target.value)} placeholder="e.g. 1" />
-          </div>
-          <div>
-            <label>… per (screens)</label>
-            <input type="number" min={0} value={sharedDeviceScreens} onChange={(e) => setSharedDeviceScreens(e.target.value)} placeholder="e.g. 4" />
-          </div>
-          <div>
-            <label>Frame / housing description</label>
-            <input value={frameNote} onChange={(e) => setFrameNote(e.target.value)} placeholder="optional" />
-          </div>
-          <div>
-            <label>Service description suffix</label>
-            <input value={serviceDescriptionSuffix} onChange={(e) => setServiceDescriptionSuffix(e.target.value)} placeholder="optional" />
-          </div>
-        </div>
-
+        </>)}
         {err && <div className="error" style={{ marginTop: 8 }}>{err}</div>}
         {!canAddSpecific && (
           <p className="muted" style={{ marginTop: 12 }}>
@@ -3620,8 +3592,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         )}
         <p className="muted" style={{ marginTop: 12 }}>
           {isEditing
-            ? 'Saves all changes (panel, geometry, components, options & services) to this screen and re-prices it.'
-            : 'Adds the LED screen with the panel, geometry, components and the options & services above — all in one. You can still tweak options later in the per-screen editor.'}
+            ? 'Saves all changes (screen, freight, metalwork, installation and extras) to this screen and re-prices it.'
+            : 'Adds the chosen screen with everything above — all in one. You can still change options later in the per-screen editor.'}
         </p>
         <div className="step-actions">
           <button className="primary" onClick={() => addScreen()} disabled={busy || !canAddSpecific}>
@@ -3649,7 +3621,6 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           )}
         </div>
       </div>
-      )}
     </div>
   );
 }
@@ -4456,12 +4427,61 @@ function LedOptionsEditor({ quote, screen, onChange }: { quote: Quote; screen: L
     }
   };
 
+  // Same sections as the add form (new flow): Freight → Metalwork → Installation → Extras.
+  const editorField = (t: (typeof LED_OPTION_TABLES)[number]) => (
+    <div key={t.key}>
+      {t.key === 'coatingId' ? (
+        <>
+          <label title={`${PROTECTIVE_COATING} — priced per m² from the coating catalogue`}>
+            Protective coating
+          </label>
+          <input
+            type="checkbox"
+            checked={screenGobIncluded || (!screenIsCob && !!selected.coatingId)}
+            disabled={!canWrite || screenIsCob || screenGobIncluded}
+            onChange={(e) => {
+              const row = protectiveCoatingRow(optionRows.coatingId);
+              setSelected((p) => ({ ...p, coatingId: e.target.checked && row ? String(row.id) : '' }));
+              setSaved(false);
+            }}
+            style={{ width: 'auto' }}
+          />
+          {screenGobIncluded ? (
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+              Included — this product&apos;s price already includes GOB protective coating.
+            </p>
+          ) : screenIsCob && (
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+              Not needed — this is a COB panel, already resin-sealed.
+            </p>
+          )}
+        </>
+      ) : (
+        <>
+          <label>{t.label}</label>
+          <SearchSelect
+            value={selected[t.key]}
+            onChange={(v) => { setSelected((p) => ({ ...p, [t.key]: v })); setSaved(false); }}
+            allowEmpty
+            placeholder={`Select ${t.label.toLowerCase()}…`}
+            options={(optionRows[t.key] ?? []).map((o) => ({ value: o.id, label: o.name ?? o.model ?? '' }))}
+            disabled={!canWrite}
+          />
+        </>
+      )}
+    </div>
+  );
+  const editorFields = (keys: readonly LedOptionKey[]) =>
+    LED_OPTION_TABLES.filter((t) => keys.includes(t.key)).map(editorField);
+
   return (
     <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px dashed var(--border)' }}>
       <p className="muted" style={{ marginTop: 0 }}>
         Options &amp; services for this screen — all optional. Saving re-prices the screen.
       </p>
-      <h4 style={{ margin: '6px 0 4px' }} data-section="Metalwork">Metalwork</h4>
+      <h4 style={{ margin: '6px 0 4px' }} data-section="Freight">Freight</h4>
+      <div className="grid3">{editorFields(FREIGHT_KEYS)}</div>
+      <h4 style={{ margin: '14px 0 4px' }} data-section="Metalwork">Metalwork</h4>
       <MetalworkFields
         frameId={selected.frameId} trimId={selected.trimId} backCover={backCover}
         frames={optionRows.frameId ?? []} trims={optionRows.trimId ?? []} disabled={!canWrite}
@@ -4469,51 +4489,9 @@ function LedOptionsEditor({ quote, screen, onChange }: { quote: Quote; screen: L
         onTrim={(v) => { setSelected((p) => ({ ...p, trimId: v })); setSaved(false); }}
         onBackCover={(v) => { setBackCover(v); setSaved(false); }}
       />
-      <h4 style={{ margin: '14px 0 4px' }} data-section="Options & services">Options &amp; services</h4>
+      <h4 style={{ margin: '14px 0 4px' }} data-section="Installation">Installation</h4>
       <div className="grid3">
-        {LED_OPTION_TABLES.filter((t) => !METALWORK_KEYS.includes(t.key)).map((t) => (
-          <div key={t.key}>
-            {t.key === 'coatingId' ? (
-              <>
-                <label title={`${PROTECTIVE_COATING} — priced per m² from the coating catalogue`}>
-                  Protective coating
-                </label>
-                <input
-                  type="checkbox"
-                  checked={screenGobIncluded || (!screenIsCob && !!selected.coatingId)}
-                  disabled={!canWrite || screenIsCob || screenGobIncluded}
-                  onChange={(e) => {
-                    const row = protectiveCoatingRow(optionRows.coatingId);
-                    setSelected((p) => ({ ...p, coatingId: e.target.checked && row ? String(row.id) : '' }));
-                    setSaved(false);
-                  }}
-                  style={{ width: 'auto' }}
-                />
-                {screenGobIncluded ? (
-                  <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-                    Included — this product&apos;s price already includes GOB protective coating.
-                  </p>
-                ) : screenIsCob && (
-                  <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-                    Not needed — this is a COB panel, already resin-sealed.
-                  </p>
-                )}
-              </>
-            ) : (
-              <>
-                <label>{t.label}</label>
-                <SearchSelect
-                  value={selected[t.key]}
-                  onChange={(v) => { setSelected((p) => ({ ...p, [t.key]: v })); setSaved(false); }}
-                  allowEmpty
-                  placeholder={`Select ${t.label.toLowerCase()}…`}
-                  options={(optionRows[t.key] ?? []).map((o) => ({ value: o.id, label: o.name ?? o.model ?? '' }))}
-                  disabled={!canWrite}
-                />
-              </>
-            )}
-          </div>
-        ))}
+        {editorFields(INSTALL_KEYS)}
         {/* Install labour hours — sits with the install pickers, since it drives the same
             "Install, labour & freight" line. Blank = estimate from geometry + options. */}
         <div>
@@ -4547,6 +4525,8 @@ function LedOptionsEditor({ quote, screen, onChange }: { quote: Quote; screen: L
           </p>
         </div>
       </div>
+      <h4 style={{ margin: '14px 0 4px' }} data-section="Extras">Extras</h4>
+      <div className="grid3">{editorFields(['gobId', ...EXTRAS_KEYS])}</div>
       {/* Components are read-only here: this panel PATCHes options only — `updateLedScreenSchema`
           carries no `components`, and re-pricing them is the full-edit path's job. Without this the
           controller attached to a screen was invisible from the panel people actually open. */}
