@@ -249,6 +249,27 @@ export const ledScreenSchema = z.object({
 export type LedScreenInput = z.infer<typeof ledScreenSchema>;
 
 /**
+ * New flow, "Choose the screen" (feedback #27): price candidate builds with everything already chosen
+ * for the screen (freight, metalwork, installation, extras) — nothing is saved. Each candidate swaps
+ * in its own product, rotation and pixel-count controller.
+ */
+export const ledCandidatePriceSchema = z.object({
+  screen: ledScreenSchema,
+  candidates: z
+    .array(
+      z.object({
+        productId: idSchema,
+        rotated: z.boolean().default(false),
+        controllerId: idSchema.nullish(),
+        controllerCount: z.coerce.number().int().positive().optional(),
+      }),
+    )
+    .min(1)
+    .max(60),
+});
+export type LedCandidatePriceInput = z.infer<typeof ledCandidatePriceSchema>;
+
+/**
  * Patch an EXISTING LED screen's secondary options / services (U0). The product + geometry
  * (ledProductId, desiredWidth/HeightMm, rotateCabinets, components, orientation, aspectRatio) are
  * finalised when the screen is added and are NOT editable here — this is the "edit trim/frame/etc."

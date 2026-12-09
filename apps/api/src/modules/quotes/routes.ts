@@ -11,6 +11,7 @@ import {
   lineDiscountSchema,
   recordReviewSchema,
   listQuotesQuerySchema,
+  ledCandidatePriceSchema,
   ledIntakeSchema,
   ledScreenSchema,
   quoteLicenceSchema,
@@ -69,6 +70,7 @@ import {
   deleteLicence,
   configureForQuote,
   optionsForQuote,
+  priceLedCandidates,
   lcdOptionsForQuote,
   deleteLedScreen,
   duplicateLcdScreen,
@@ -424,6 +426,14 @@ export const quoteRoutes = async (
     await assertOwnership(id, actor(request));
     const body = parse(lcdOptionsSchema, request.body ?? {});
     return lcdOptionsForQuote(id, body, actor(request).role === 'admin');
+  });
+
+  // ── New flow, "Choose the screen" (#27): installed price per candidate build — read-only ──
+  app.post('/quotes/:id/screens/candidate-prices', write, async (request) => {
+    const { id } = parse(idParam, request.params);
+    await assertOwnership(id, actor(request));
+    const body = parse(ledCandidatePriceSchema, request.body);
+    return priceLedCandidates(id, body);
   });
 
   // ── Child line items (wizard steps) ──

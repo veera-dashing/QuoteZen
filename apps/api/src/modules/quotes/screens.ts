@@ -38,7 +38,7 @@ import {
   type TreeConstraints,
 } from '@quotezen/calc';
 import { applyMargin, d, mul, round } from '@quotezen/shared';
-import type { LcdScreenInput, LedIntakeInput, LedScreenInput, UpdateLedScreenInput } from '@quotezen/shared';
+import type { LcdScreenInput, LedCandidatePriceInput, LedIntakeInput, LedScreenInput, UpdateLedScreenInput } from '@quotezen/shared';
 import { AppError, notFound } from '../../errors.js';
 import { recordAudit } from '../../services/audit.js';
 import { loadPricingConfig, loadPricingContext } from '../../lib/pricing-config.js';
@@ -1133,6 +1133,67 @@ const computeLedScreenPricing = async (
   const unitSell = round(totals.totalSell);
 
   return { spec, lines: pricedLines, compRows, labourHours, freightKg, totals, unitSell, product };
+};
+
+/** One candidate's installed price (per screen and for the row's qty), or why it couldn't be priced. */
+export interface CandidatePrice {
+  productId: string;
+  rotated: boolean;
+  unitSell: string | null;
+  totalSell: string | null;
+  error: string | null;
+}
+
+/**
+ * New flow, "Choose the screen" (feedback #27): the full installed sell of each candidate build, using
+ * the SAME pricing as adding the screen (computeLedScreenPricing) with everything already chosen —
+ * freight, metalwork, installation, extras. Read-only: nothing is saved. Each candidate gets its own
+ * product, rotation and pixel-count controller (as picking it in the form would); a COB panel drops
+ * a chosen coating, as the form does. A candidate that fails to price reports its error and does not
+ * fail the rest. Priced a few at a time to keep the DB load bounded.
+ */
+export const priceLedCandidates = async (
+  quoteId: bigint,
+  body: LedCandidatePriceInput,
+): Promise<{ prices: CandidatePrice[] }> => {
+  const quote = await getQuote(quoteId);
+  const qty = body.screen.qty ?? 1;
+  const cob = await prisma.ledProduct.findMany({
+    where: { id: { in: body.candidates.map((c) => BigInt(c.productId)) }, isCob: true },
+    select: { id: true },
+  });
+  const cobIds = new Set(cob.map((p) => p.id.toString()));
+  const otherComponents = body.screen.components.filter((c) => c.componentType !== 'controller');
+
+  const priceOne = async (c: LedCandidatePriceInput['candidates'][number]): Promise<CandidatePrice> => {
+    const base = { productId: String(c.productId), rotated: c.rotated };
+    const input: LedScreenInput = {
+      ...body.screen,
+      ledProductId: c.productId,
+      rotateCabinets: c.rotated,
+      components: c.controllerId
+        ? [{ componentType: 'controller', controllerId: c.controllerId, qty: c.controllerCount ?? 1 }, ...otherComponents]
+        : otherComponents,
+      ...(cobIds.has(base.productId) ? { coatingId: undefined } : {}),
+    };
+    try {
+      const { unitSell } = await computeLedScreenPricing(quote, input);
+      return { ...base, unitSell: unitSell.toString(), totalSell: unitSell.times(qty).toString(), error: null };
+    } catch (e) {
+      return { ...base, unitSell: null, totalSell: null, error: e instanceof Error ? e.message : 'Could not price' };
+    }
+  };
+
+  const prices: CandidatePrice[] = new Array(body.candidates.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < body.candidates.length) {
+      const i = next++;
+      prices[i] = await priceOne(body.candidates[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(6, body.candidates.length) }, worker));
+  return { prices };
 };
 
 export const addLedScreen = async (userId: bigint, quoteId: bigint, input: LedScreenInput) => {

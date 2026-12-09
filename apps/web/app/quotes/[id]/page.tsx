@@ -2255,46 +2255,48 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       return { componentType: c.componentType, [def.idField as LedComponentIdField]: Number(c.itemId), qty: c.qty };
     });
 
+  // Everything on the form except the product + rotation: the add/save body, and what the
+  // "Choose the screen" list prices each candidate with (new flow, #27).
+  const screenBody = (): Record<string, unknown> => {
+    // Selected option FKs (omit empties), housing/notes — all carried in the one add POST/PUT.
+    const optionFks: Record<string, number> = {};
+    for (const t of LED_OPTION_TABLES) if (selectedOpts[t.key]) optionFks[t.key] = Number(selectedOpts[t.key]);
+    return {
+      screenName: name || undefined,
+      desiredWidthMm: Number(w),
+      desiredHeightMm: Number(h),
+      intakeAnswers: intakeToSend,
+      // S1 inputs (only sent when set).
+      ...(ledOrientation ? { orientation: ledOrientation } : {}),
+      ...(aspectRatioId ? { aspectRatioId: Number(aspectRatioId) } : {}),
+      components: componentPayload(),
+      // Options & services FKs (only the selected ones).
+      ...optionFks,
+      backCover,
+      labourHoursOverride:
+        hoursMode === 'manual' && labourHoursOverride.trim() !== '' ? Number(labourHoursOverride) : null,
+      sharedController,
+      ...(recessDepthMm.trim() !== '' ? { recessDepthMm: Number(recessDepthMm) } : {}),
+      ...(sunExposure ? { sunExposure } : {}),
+      ...(wallSubstrate.trim() ? { wallSubstrate: wallSubstrate.trim() } : {}),
+      ...(controllerLocation.trim() ? { controllerLocation: controllerLocation.trim() } : {}),
+      ...(spaceAroundScreenMm.trim() !== '' ? { spaceAroundScreenMm: Number(spaceAroundScreenMm) } : {}),
+      ...(sharedDevicePlayers.trim() !== '' ? { sharedDevicePlayers: Number(sharedDevicePlayers) } : {}),
+      ...(sharedDeviceScreens.trim() !== '' ? { sharedDeviceScreens: Number(sharedDeviceScreens) } : {}),
+      ...(frameNote.trim() ? { frameNote: frameNote.trim() } : {}),
+      ...(serviceDescriptionSuffix.trim() ? { serviceDescriptionSuffix: serviceDescriptionSuffix.trim() } : {}),
+      flatnessRequired,
+    };
+  };
+
   const addScreen = async () => {
     setBusy(true);
     setErr(null);
     try {
-      // Selected option FKs (omit empties), housing/notes — all carried in the one add POST/PUT.
-      const optionFks: Record<string, number> = {};
-      for (const t of LED_OPTION_TABLES) if (selectedOpts[t.key]) optionFks[t.key] = Number(selectedOpts[t.key]);
-      // A COB panel is sealed at manufacture: drop any coating carried over from a previously
-      // selected non-COB product, so it can never be charged for one.
-      if (selectedIsCob) delete optionFks.coatingId;
-      // GOB-included product: the coating is already in its price — never send a chargeable one.
-      if (selectedGobIncluded) delete optionFks.coatingId;
-      const body = {
-        screenName: name || undefined,
-        ledProductId: Number(productId),
-        desiredWidthMm: Number(w),
-        desiredHeightMm: Number(h),
-        rotateCabinets: rotate,
-        intakeAnswers: intakeToSend,
-        // S1 inputs (only sent when set).
-        ...(ledOrientation ? { orientation: ledOrientation } : {}),
-        ...(aspectRatioId ? { aspectRatioId: Number(aspectRatioId) } : {}),
-        components: componentPayload(),
-        // Options & services FKs (only the selected ones).
-        ...optionFks,
-        backCover,
-        labourHoursOverride:
-          hoursMode === 'manual' && labourHoursOverride.trim() !== '' ? Number(labourHoursOverride) : null,
-        sharedController,
-        ...(recessDepthMm.trim() !== '' ? { recessDepthMm: Number(recessDepthMm) } : {}),
-        ...(sunExposure ? { sunExposure } : {}),
-        ...(wallSubstrate.trim() ? { wallSubstrate: wallSubstrate.trim() } : {}),
-        ...(controllerLocation.trim() ? { controllerLocation: controllerLocation.trim() } : {}),
-        ...(spaceAroundScreenMm.trim() !== '' ? { spaceAroundScreenMm: Number(spaceAroundScreenMm) } : {}),
-        ...(sharedDevicePlayers.trim() !== '' ? { sharedDevicePlayers: Number(sharedDevicePlayers) } : {}),
-        ...(sharedDeviceScreens.trim() !== '' ? { sharedDeviceScreens: Number(sharedDeviceScreens) } : {}),
-        ...(frameNote.trim() ? { frameNote: frameNote.trim() } : {}),
-        ...(serviceDescriptionSuffix.trim() ? { serviceDescriptionSuffix: serviceDescriptionSuffix.trim() } : {}),
-        flatnessRequired,
-      };
+      const body: Record<string, unknown> = { ...screenBody(), ledProductId: Number(productId), rotateCabinets: rotate };
+      // A COB panel is sealed at manufacture, and a GOB-included product already carries its coating:
+      // never send a chargeable coating for either (one may be left over from a previous product).
+      if (selectedIsCob || selectedGobIncluded) delete body.coatingId;
       if (isEditing && editScreen) {
         // V4 full re-edit — PUT the whole body (qty is preserved server-side when omitted).
         await api(`/quotes/${quote.id}/led-screens/${editScreen.id}`, { method: 'PUT', body: JSON.stringify(body) });
@@ -2445,6 +2447,79 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       return addScreen();
     });
   });
+
+  // ── New flow, "Choose the screen" (#27): the full installed price of each listed build ──
+  // Priced by the API with everything chosen above (freight, metalwork, installation, extras), saving
+  // nothing. Re-priced automatically when those choices change; only the rows on show are priced.
+  type CandidatePrice = { unitSell: string | null; totalSell: string | null; error: string | null };
+  const [candidatePrices, setCandidatePrices] = useState<Record<string, CandidatePrice>>({});
+  const [pricingBusy, setPricingBusy] = useState(false);
+  const candKey = (productId: string, rotated: boolean) => `${productId}:${rotated ? 1 : 0}`;
+  const shownCandidates: ConfigOption[] = [];
+  if (options) {
+    const banded = withinBand(options, selectedBand);
+    const q = configSearch.trim().toLowerCase();
+    shownCandidates.push(...sortConfigs(q ? banded.filter((o) => configMatches(o, q)) : banded, sortKey, sortDir).slice(0, 50));
+  }
+  if (tiers) shownCandidates.push(...withinBand(tiers, selectedBand));
+  const uniqueCandidates = [...new Map(shownCandidates.map((o) => [candKey(o.productId, o.rotated), o])).values()].slice(0, 60);
+  const priceQty = editScreen?.qty && editScreen.qty > 1 ? editScreen.qty : 1;
+  // Text-only fields (name, notes) don't change the price, so typing them doesn't trigger a re-price.
+  const { screenName: _n, frameNote: _f, serviceDescriptionSuffix: _s, wallSubstrate: _w, controllerLocation: _c, ...pricedFields } = screenBody();
+  const pricingInputs = JSON.stringify({ screen: pricedFields, qty: priceQty });
+  const pricingCandidates = JSON.stringify(uniqueCandidates.map((o) => [o.productId, o.rotated, o.suggestedControllerId ?? null, o.controllerCount ?? 1]));
+  const lastPricingInputs = useRef('');
+  useEffect(() => {
+    if (uniqueCandidates.length === 0 || !(Number(w) > 0) || !(Number(h) > 0)) return;
+    // The choices above changed → every shown price is stale; otherwise only price rows not yet priced.
+    const inputsChanged = lastPricingInputs.current !== pricingInputs;
+    const todo = inputsChanged ? uniqueCandidates : uniqueCandidates.filter((o) => !candidatePrices[candKey(o.productId, o.rotated)]);
+    if (todo.length === 0) return;
+    let cancelled = false;
+    const t = setTimeout(async () => {
+      setPricingBusy(true);
+      try {
+        const res = await api<{ prices: Array<CandidatePrice & { productId: string; rotated: boolean }> }>(
+          `/quotes/${quote.id}/screens/candidate-prices`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              screen: { ...JSON.parse(pricingInputs).screen, qty: priceQty },
+              candidates: todo.map((o) => ({
+                productId: Number(o.productId),
+                rotated: o.rotated,
+                ...(o.suggestedControllerId ? { controllerId: Number(o.suggestedControllerId), controllerCount: Math.max(1, o.controllerCount ?? 1) } : {}),
+              })),
+            }),
+          },
+        );
+        if (cancelled) return;
+        lastPricingInputs.current = pricingInputs;
+        setCandidatePrices((prev) => {
+          const next = inputsChanged ? {} : { ...prev };
+          for (const p of res.prices) next[candKey(p.productId, p.rotated)] = p;
+          return next;
+        });
+      } catch {
+        // Prices are a guide; the list still works without them (the screen is priced when added).
+      } finally {
+        if (!cancelled) setPricingBusy(false);
+      }
+    }, 600);
+    return () => { cancelled = true; clearTimeout(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pricingInputs, pricingCandidates, quote.id]);
+  const fmtMoney = (v: string) => `$${Math.round(Number(v)).toLocaleString()}`;
+  const installedPrice = (productId: string, rotated: boolean) => {
+    const p = candidatePrices[candKey(productId, rotated)];
+    if (!p) return <span className="muted">{pricingBusy ? 'Pricing…' : '—'}</span>;
+    if (p.error || !p.unitSell) return <span className="muted" title={p.error ?? undefined}>n/a</span>;
+    return (
+      <b title={priceQty > 1 && p.totalSell ? `${fmtMoney(p.totalSell)} for ${priceQty} screens` : 'Per screen, before any quote discount'}>
+        {fmtMoney(p.unitSell)}
+      </b>
+    );
+  };
 
   // One LED option picker (freight, install, warranty, …) — shared by the Freight, Installation and
   // Extras sections of the new flow. Protective coating is a yes/no; the rest are catalogue pickers.
@@ -3163,7 +3238,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           <h3 style={{ margin: 0 }} data-section="Choose the screen">Choose the screen</h3>
           {productId && accordionOpen && <button className="ghost" onClick={() => setAccordionOpen(false)}>Collapse</button>}
         </div>
-        <p className="muted">Find the LED products that fit everything above, then pick one.</p>
+        <p className="muted">Find the LED products that fit everything above, then pick one. Each shows its installed price per screen — with the freight, metalwork, installation and extras chosen above (before any quote discount).</p>
         {!accordionOpen && productId ? (
           <div className="list-row" style={{ alignItems: 'center' }}>
             <div>
@@ -3375,6 +3450,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                           </td>
                         </tr>
                         <tr><td className="muted">Tolerance</td><td>{toleranceLabel(t)}</td></tr>
+                        <tr><td className="muted">Installed price</td><td>{installedPrice(t.productId, t.rotated)}</td></tr>
                         <tr><td className="muted">Supply sell</td><td>${t.supplySellAud}</td></tr>
                         {getRole() === 'admin' && (
                           <>
@@ -3449,6 +3525,9 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                       Product{sortKey === 'model' ? (sortDir === 'asc' ? ' ▲' : ' ▼') : ''}
                     </th>
                     <th style={{ whiteSpace: 'nowrap' }}>Action</th>
+                    <th className="cell-num" style={{ whiteSpace: 'nowrap' }} title="Per screen, with the freight, metalwork, installation and extras chosen above — before any quote discount">
+                      Installed price
+                    </th>
                     {CONFIG_COLUMNS.filter((c) => c.key !== 'model').map((c) => (
                       <th
                         key={c.key}
@@ -3543,6 +3622,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                           👁 Preview
                         </button>
                       </td>
+                      <td className="cell-num" style={{ whiteSpace: 'nowrap' }}>{installedPrice(o.productId, o.rotated)}</td>
                       <td>{o.manufacturerName ?? '—'}</td>
                       <td className="cell-num">{o.modelPriority}</td>
                       <td className="cell-num">{o.pixelPitchMm != null ? o.pixelPitchMm : '—'}</td>
