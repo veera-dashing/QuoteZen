@@ -273,6 +273,23 @@ model Location {
 }
 
 /**
+ * Postcode-specific labour uplift ($/hr). Seen supply the list (postcode, locality, state, uplift) and
+ * import it as CSV from Reference data. When a quote's `sitePostcode` matches an active row, its
+ * `hourlyUplift` REPLACES the quote location's `hourly_uplift`. Empty table = strict no-op.
+ */
+model RegionalUplift {
+  id           BigInt  @id @default(autoincrement())
+  postcode     String  @unique
+  locality     String?
+  state        String?
+  hourlyUplift Decimal @map("hourly_uplift") @db.Decimal(12, 2)
+  note         String?
+  deprecated   Boolean @default(false) @map("deprecated")
+
+  @@map("regional_uplifts")
+}
+
+/**
  * AA6b — region/product-specific freight override (workshop rule #18: "global freight card + region-
  * & product-specific overrides; handle free-to-location-but-charged ~$90/screen"). Layered ON TOP of
  * the global weight-based freight card: when a row matches a LED screen, the screen's freight becomes
@@ -917,6 +934,8 @@ model Quote {
   discountNote          String?     @map("discount_note")
   /** Quote-wide PI capture (U0): the install site address and free-text project notes. */
   siteAddress           String?     @map("site_address")
+  /// Site postcode — looks up a postcode-specific hourly uplift in `regional_uplifts` (replaces the location's).
+  sitePostcode          String?     @map("site_postcode")
   projectNotes          String?     @map("project_notes")
   // AA1 — site/context intake fields (one-per-quote site details from the workshop intake questionnaire).
   /** The end customer / where it's installed (distinct from the buying `client`). */

@@ -35,6 +35,11 @@ export interface TableDef {
   listFields: string[];
   searchFields: string[];
   readonly?: boolean;
+  /**
+   * Natural key for CSV import: a row with no `id` whose key value already exists UPDATES that row
+   * instead of creating a duplicate (so a re-imported list refreshes in place).
+   */
+  importKey?: string;
 }
 
 const cap = (s: string): string =>
@@ -114,6 +119,17 @@ export const TABLES: TableDef[] = [
       f('frameFreight', 'decimal', true), f('trimFreight', 'decimal', true), f('hourlyUplift', 'decimal', true),
     ],
     listFields: ['name', 'freightMultiplier', 'freightMin', 'hourlyUplift'],
+  },
+  {
+    // Postcode-specific labour uplift, supplied by Seen as a CSV list. Matched on postcode on import
+    // (re-import updates). Replaces the location's hourly uplift when the quote's site postcode matches.
+    resource: 'regional-uplifts', model: 'regionalUplift', label: 'Regional Uplifts (postcodes)', group: 'Locations & Freight',
+    titleField: 'postcode', searchFields: ['postcode', 'locality', 'state'], importKey: 'postcode',
+    fields: [
+      f('postcode', 'string', true), f('locality'), f('state'), { ...f('hourlyUplift', 'decimal', true), min: 0 },
+      f('note'), DEPRECATED,
+    ],
+    listFields: ['postcode', 'locality', 'state', 'hourlyUplift', 'deprecated'],
   },
   {
     resource: 'freight-options', model: 'freightOption', label: 'Freight Options', group: 'Locations & Freight',

@@ -47,6 +47,7 @@ const QUOTE_HEADER_FIELDS = [
   'discountMode',
   'discountNote',
   'siteAddress',
+  'sitePostcode',
   'projectNotes',
   'endCustomer',
   'airsideLandside',
@@ -209,6 +210,7 @@ export const createQuote = async (userId: bigint, input: CreateQuoteInput, actor
         discountScope: input.discountScope ?? 'one_off',
         discountNote: input.discountNote ?? null,
         siteAddress: input.siteAddress ?? null,
+        sitePostcode: input.sitePostcode || null,
         projectNotes: input.projectNotes ?? null,
         endCustomer: input.endCustomer ?? null,
         airsideLandside: input.airsideLandside ?? null,
@@ -422,6 +424,7 @@ export const updateQuote = async (
   if (input.discountMode !== undefined) data.discountMode = input.discountMode;
   if (input.discountNote !== undefined) data.discountNote = input.discountNote;
   if (input.siteAddress !== undefined) data.siteAddress = input.siteAddress;
+  if (input.sitePostcode !== undefined) data.sitePostcode = input.sitePostcode || null;
   if (input.projectNotes !== undefined) data.projectNotes = input.projectNotes;
   if (input.endCustomer !== undefined) data.endCustomer = input.endCustomer;
   if (input.airsideLandside !== undefined) data.airsideLandside = input.airsideLandside;

@@ -121,7 +121,7 @@ interface Quote {
   // Uploaded quote documents (present when included) — the summary shows the count only.
   documents?: QuoteDoc[];
   // Quote-level PI / commercial fields (U1).
-  requestedShippingDate?: string | null; siteAddress?: string | null; projectNotes?: string | null;
+  requestedShippingDate?: string | null; siteAddress?: string | null; sitePostcode?: string | null; projectNotes?: string | null;
   // AA1 — site/context intake fields (one-per-quote site details).
   endCustomer?: string | null; airsideLandside?: string | null;
   powerDataAvailable?: string | null;
@@ -599,6 +599,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
     quote?.requestedShippingDate ? quote.requestedShippingDate.slice(0, 10) : '',
   );
   const [siteAddress, setSiteAddress] = useState(quote?.siteAddress ?? '');
+  const [sitePostcode, setSitePostcode] = useState(quote?.sitePostcode ?? '');
   const [projectNotes, setProjectNotes] = useState(quote?.projectNotes ?? '');
   // AA1 — site/context intake fields (one-per-quote site details from the intake questionnaire).
   const [airsideLandside, setAirsideLandside] = useState(quote?.airsideLandside ?? '');
@@ -750,6 +751,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       viewerUserIds: [...selectedViewers].map(Number),
       requestedShippingDate: requestedShippingDate || null,
       siteAddress: siteAddress.trim() ? siteAddress.trim() : null,
+      sitePostcode: sitePostcode.trim() ? sitePostcode.trim() : null,
       projectNotes: projectNotes.trim() ? projectNotes.trim() : null,
       // AA1 — site/context intake fields (null clears).
       airsideLandside: airsideLandside || null,
@@ -795,7 +797,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
     } finally {
       setBusy(false);
     }
-  }, [isNew, router, quote, jobReference, currencyCode, clientId, locationId, selectedViewers, requestedShippingDate, siteAddress, projectNotes, airsideLandside, mediaPlayerSupply, storeSizeSqm, priceSensitivity, budgetAud, tenureMonths, clientMustHaves, needsSolutionsEngineer, accountExec, onChange]);
+  }, [isNew, router, quote, jobReference, currencyCode, clientId, locationId, selectedViewers, requestedShippingDate, siteAddress, sitePostcode, projectNotes, airsideLandside, mediaPlayerSupply, storeSizeSqm, priceSensitivity, budgetAud, tenureMonths, clientMustHaves, needsSolutionsEngineer, accountExec, onChange]);
 
   const save = persist;
 
@@ -864,6 +866,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
         <div className="grid3">
           <div><label>Install start date</label><input value={quote.requestedShippingDate ? quote.requestedShippingDate.slice(0, 10) : ''} readOnly /></div>
           <div><label>Site address</label><input value={quote.siteAddress ?? ''} readOnly /></div>
+          <div><label>Site postcode</label><input value={quote.sitePostcode ?? ''} readOnly /></div>
           {/* Discount is not shown on Details for writers, so it isn't shown here either — a viewer
               reads it in the sidebar's Discount section and on the Review step. */}
         </div>
@@ -950,6 +953,13 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
         <div>
           <label>Site address</label>
           <input value={siteAddress} onChange={(e) => { setSiteAddress(e.target.value); setDirty(true); }} placeholder="e.g. 12 Site St, Sydney" />
+        </div>
+        <div>
+          {/* A postcode listed in Reference data → Regional Uplifts uses that hourly uplift instead of
+              the location's. Applies to screens added or re-saved after the postcode is set. */}
+          <label>Site postcode</label>
+          <input value={sitePostcode} maxLength={10} inputMode="numeric" onChange={(e) => { setSitePostcode(e.target.value); setDirty(true); }} placeholder="e.g. 3030" />
+          <div className="muted" style={{ fontSize: 12 }}>Sets the regional labour uplift, if this postcode is listed.</div>
         </div>
         {/* No discount field here at all — it belongs to the Review step, applied against the final
             figure. The sidebar's Discount section still shows the effective rate at every stage. */}

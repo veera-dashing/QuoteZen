@@ -43,6 +43,8 @@ export const createQuoteSchema = z.object({
   discountNote: z.string().max(500).optional(),
   /** Quote-wide PI capture (U0). */
   siteAddress: z.string().max(500).optional(),
+  /** Site postcode — picks a postcode-specific hourly uplift (regional_uplifts) over the location's. */
+  sitePostcode: z.string().trim().max(10).optional(),
   projectNotes: z.string().max(2000).optional(),
   /** AA1 — site/context intake fields (one-per-quote site details from the intake questionnaire). */
   endCustomer: z.string().max(200).optional(),
@@ -83,6 +85,7 @@ export const updateQuoteSchema = createQuoteSchema.partial().extend({
   /** Discount justification note (nullish on update so it can be cleared). */
   discountNote: z.string().max(500).nullish(),
   siteAddress: z.string().max(500).nullish(),
+  sitePostcode: z.string().trim().max(10).nullish(),
   projectNotes: z.string().max(2000).nullish(),
   /** AA1 — site/context intake fields (nullish on update so they can be cleared). */
   endCustomer: z.string().max(200).nullish(),

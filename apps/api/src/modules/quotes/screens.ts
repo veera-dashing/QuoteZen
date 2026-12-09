@@ -641,6 +641,26 @@ export const lcdOptionsForQuote = async (
 };
 
 /**
+ * Hourly labour uplift for a quote's site. A postcode-specific row in `regional_uplifts` (active, and
+ * matching the quote's `sitePostcode`) REPLACES the location's `hourly_uplift`; otherwise the location's
+ * value is used (0 with no location). With the table empty this is a strict no-op.
+ */
+export const resolveHourlyUplift = async (quote: {
+  sitePostcode?: string | null;
+  location?: { hourlyUplift: unknown } | null;
+}): Promise<{ rate: number; regionLabel: string | null }> => {
+  const postcode = quote.sitePostcode?.trim();
+  if (postcode) {
+    const row = await prisma.regionalUplift.findFirst({ where: { postcode, deprecated: false } });
+    if (row) {
+      const where = [row.locality, row.state].filter(Boolean).join(' ');
+      return { rate: Number(row.hourlyUplift), regionLabel: where ? `${where} ${postcode}` : postcode };
+    }
+  }
+  return { rate: quote.location ? Number(quote.location.hourlyUplift) : 0, regionLabel: null };
+};
+
+/**
  * AA6b — resolve the best-matching freight override for a LED screen (workshop rule #18). Loads the
  * ACTIVE (non-deprecated) `freight_overrides` once and picks the most-specific match:
  *   • `locationId` null OR == the quote's location, AND `manufacturerId` null OR == the product's mfr;
@@ -1034,7 +1054,7 @@ const computeLedScreenPricing = async (
     const overheadCostAud = baseOverhead + (hasMediaplayer ? MEDIAPLAYER_CONFIG_COST_AUD : 0);
 
     const labourRate = config.freight.installLabour ?? 95;
-    const hourlyUplift = quote.location ? Number(quote.location.hourlyUplift) : 0;
+    const { rate: hourlyUplift, regionLabel } = await resolveHourlyUplift(quote);
     const install = ledInstall(
       {
         labourHours,
@@ -1085,7 +1105,12 @@ const computeLedScreenPricing = async (
       add(`Frame install (${hours.frame} h × $${labourRate})`, hours.frame * labourRate);
       add(`Hanging install uplift (${hours.hanging} h × $${labourRate})`, hours.hanging * labourRate);
     }
-    add(`Location hourly uplift (${labourHours} h × $${hourlyUplift})`, labourHours * hourlyUplift);
+    add(
+      regionLabel
+        ? `Regional hourly uplift — ${regionLabel} (${labourHours} h × $${hourlyUplift})`
+        : `Location hourly uplift (${labourHours} h × $${hourlyUplift})`,
+      labourHours * hourlyUplift,
+    );
     add(engineering ? `Engineering — ${engineering.name}` : 'Engineering (none)', engineering ? Number(engineering.price) : 0);
 
     // Safety net: the itemised lines must total the install cost to the cent. Any rounding residual
@@ -1940,7 +1965,7 @@ export const updateLcdScreen = async (
   if (!screen) throw notFound('LCD screen', screenId.toString());
 
   const { resolved, priceScreenMediaplayer, priceBracketShroud, priceServices, priceTotal } =
-    await computeLcdScreenPricing(input, Number(quote.location?.hourlyUplift ?? 0));
+    await computeLcdScreenPricing(input, (await resolveHourlyUplift(quote)).rate);
 
   const updated = await prisma.$transaction(async (tx) => {
     const row = await tx.quoteLcdScreen.update({
@@ -2028,7 +2053,7 @@ export const updateLcdScreen = async (
 export const addLcdScreen = async (userId: bigint, quoteId: bigint, input: LcdScreenInput) => {
   const quote = await getQuote(quoteId);
   const { resolved, priceScreenMediaplayer, priceBracketShroud, priceServices, priceTotal } =
-    await computeLcdScreenPricing(input, Number(quote.location?.hourlyUplift ?? 0));
+    await computeLcdScreenPricing(input, (await resolveHourlyUplift(quote)).rate);
 
   const screen = await prisma.$transaction(async (tx) => {
     const maxOrder = await tx.quoteLcdScreen.aggregate({ where: { quoteId }, _max: { sortOrder: true } });
