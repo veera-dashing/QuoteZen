@@ -10,7 +10,7 @@ import type { Row, TableDef } from '@/lib/types';
 import type { LedIntakeInput } from '@quotezen/shared';
 import { UnsavedGuardProvider, useFormDirty, useUnsavedGuard } from '@/components/UnsavedGuard';
 
-interface Opt { id: string; name?: string; model?: string; sell?: string | null; totalCost?: string | null; usd?: string | null; category?: string; code?: string; brand?: string | null; years?: number; rate?: string | number | null; isCob?: boolean; gobIncluded?: boolean | null }
+interface Opt { id: string; name?: string; model?: string; sell?: string | null; totalCost?: string | null; usd?: string | null; category?: string; code?: string; brand?: string | null; years?: number; rate?: string | number | null; isCob?: boolean; gobIncluded?: boolean | null; backcoverCost?: string | null }
 
 /**
  * A NEW screen pre-selects the 3-year warranty. This mirrors the `standard_warranty_years` setting
@@ -1218,6 +1218,45 @@ const LED_OPTION_TABLES = [
   { key: 'coatingId', slug: 'coating-options', label: 'Coating' }, // AA4 — protective / gold coating
 ] as const;
 type LedOptionKey = (typeof LED_OPTION_TABLES)[number]['key'];
+/** Frame + trim are shown in their own "Metalwork" group (with back cover), not with the other options. */
+const METALWORK_KEYS: readonly LedOptionKey[] = ['frameId', 'trimId'];
+
+/**
+ * Metalwork — frame, trim and back cover together (feedback 01/12). Pricing is unchanged: the frame
+ * and trim are still the screen's FKs, and a ticked back cover still adds the chosen frame's
+ * back-cover cost. The hint says whether the chosen frame takes a back cover at all.
+ */
+function MetalworkFields(props: {
+  frameId: string; trimId: string; backCover: boolean;
+  frames: Opt[]; trims: Opt[]; disabled?: boolean;
+  onFrame: (v: string) => void; onTrim: (v: string) => void; onBackCover: (v: boolean) => void;
+}) {
+  const frame = props.frames.find((f) => f.id === props.frameId);
+  const takesBackCover = !!frame && Number(frame.backcoverCost ?? 0) > 0;
+  const hint = !frame
+    ? 'Pick a frame first — the back cover is priced from the frame.'
+    : takesBackCover
+      ? 'This frame takes a back cover — tick to add it to the price.'
+      : 'This frame has no separate back cover.';
+  const opts = (rows: Opt[]) => rows.map((o) => ({ value: o.id, label: o.name ?? o.model ?? '' }));
+  return (
+    <div className="grid3">
+      <div>
+        <label>Frame</label>
+        <SearchSelect value={props.frameId} onChange={props.onFrame} allowEmpty placeholder="Select frame…" options={opts(props.frames)} disabled={props.disabled} />
+      </div>
+      <div>
+        <label>Trim</label>
+        <SearchSelect value={props.trimId} onChange={props.onTrim} allowEmpty placeholder="Select trim…" options={opts(props.trims)} disabled={props.disabled} />
+      </div>
+      <div>
+        <label>Back cover</label>
+        <input type="checkbox" checked={props.backCover} disabled={props.disabled} onChange={(e) => props.onBackCover(e.target.checked)} style={{ width: 'auto' }} />
+        <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>{hint}</p>
+      </div>
+    </div>
+  );
+}
 
 // The four LED component pickers. Each maps a ledComponentSchema `componentType` to its catalog
 // admin table (served by GET /admin/<slug>?take=200 → { rows }) and to the single id field the
@@ -3415,14 +3454,22 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
             </p>
           </div>
         </div>
+        <h4 style={{ margin: '16px 0 4px' }} data-section="Metalwork">Metalwork</h4>
+        <MetalworkFields
+          frameId={selectedOpts.frameId} trimId={selectedOpts.trimId} backCover={backCover}
+          frames={optionRows.frameId ?? []} trims={optionRows.trimId ?? []}
+          onFrame={(v) => setSelectedOpts((p) => ({ ...p, frameId: v }))}
+          onTrim={(v) => setSelectedOpts((p) => ({ ...p, trimId: v }))}
+          onBackCover={setBackCover}
+        />
         <h4 style={{ margin: '16px 0 4px' }} data-section="Options & services">Options &amp; services</h4>
         <p className="muted" style={{ marginTop: 0 }}>
-          Frame, trim, install, freight, warranty and more — all optional; each is priced with the screen.
+          Install, freight, warranty and more — all optional; each is priced with the screen.
           {selectedOpts.gobId && ' GOB is set in the Environment & suitability section above.'}
         </p>
         <div className="grid3">
           {/* GOB is its own up-front control in the first section (single source: selectedOpts.gobId). */}
-          {LED_OPTION_TABLES.filter((t) => t.key !== 'gobId').map((t) => (
+          {LED_OPTION_TABLES.filter((t) => t.key !== 'gobId' && !METALWORK_KEYS.includes(t.key)).map((t) => (
             t.key === 'coatingId' ? (
               // Protective coating is a yes/no on the screen, defaulted from the client's standing
               // requirement. It still writes the catalogue FK, so pricing is unchanged.
@@ -3515,10 +3562,6 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         </div>
         <h4 style={{ margin: '14px 0 4px' }} data-section="Housing & descriptions">Housing &amp; descriptions</h4>
         <div className="grid3">
-          <div>
-            <label>Back cover</label>
-            <input type="checkbox" checked={backCover} onChange={(e) => setBackCover(e.target.checked)} style={{ width: 'auto' }} />
-          </div>
           <div>
             <label>Recess depth (mm)</label>
             <input type="number" min={0} value={recessDepthMm} onChange={(e) => setRecessDepthMm(e.target.value)} placeholder="optional" />
@@ -4402,8 +4445,17 @@ function LedOptionsEditor({ quote, screen, onChange }: { quote: Quote; screen: L
       <p className="muted" style={{ marginTop: 0 }}>
         Options &amp; services for this screen — all optional. Saving re-prices the screen.
       </p>
+      <h4 style={{ margin: '6px 0 4px' }} data-section="Metalwork">Metalwork</h4>
+      <MetalworkFields
+        frameId={selected.frameId} trimId={selected.trimId} backCover={backCover}
+        frames={optionRows.frameId ?? []} trims={optionRows.trimId ?? []} disabled={!canWrite}
+        onFrame={(v) => { setSelected((p) => ({ ...p, frameId: v })); setSaved(false); }}
+        onTrim={(v) => { setSelected((p) => ({ ...p, trimId: v })); setSaved(false); }}
+        onBackCover={(v) => { setBackCover(v); setSaved(false); }}
+      />
+      <h4 style={{ margin: '14px 0 4px' }} data-section="Options & services">Options &amp; services</h4>
       <div className="grid3">
-        {LED_OPTION_TABLES.map((t) => (
+        {LED_OPTION_TABLES.filter((t) => !METALWORK_KEYS.includes(t.key)).map((t) => (
           <div key={t.key}>
             {t.key === 'coatingId' ? (
               <>
@@ -4521,10 +4573,6 @@ function LedOptionsEditor({ quote, screen, onChange }: { quote: Quote; screen: L
               ? `One controller for all ${screen.qty} screen(s) on this row.`
               : 'One controller per screen on this row.'}
           </p>
-        </div>
-        <div>
-          <label>Back cover</label>
-          <input type="checkbox" checked={backCover} disabled={!canWrite} onChange={(e) => { setBackCover(e.target.checked); setSaved(false); }} style={{ width: 'auto' }} />
         </div>
         <div>
           <label>Frame / housing description</label>
