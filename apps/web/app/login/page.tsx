@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { ApiError, login } from '@/lib/api';
+import { ApiError, login, safeNextPath } from '@/lib/api';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -17,7 +17,9 @@ export default function LoginPage() {
     setError(null);
     try {
       await login(email, password);
-      router.replace('/quotes');
+      // Back to the page the session expired on (e.g. the quote being edited), else the dashboard.
+      const next = safeNextPath(new URLSearchParams(window.location.search).get('next'));
+      router.replace(next ?? '/quotes');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Login failed');
     } finally {
