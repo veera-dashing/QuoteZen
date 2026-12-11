@@ -70,9 +70,17 @@ describe('screen requirements filter the screen finder', () => {
     for (const p of await productsOf(smd.options)) expect(moduleTypeOf(p)).toBe('smd');
   });
 
-  it('cut cabinets excluded → no option needs cut cabinets', { timeout: 300_000 }, async () => {
+  it('cut cabinets excluded → whole-cabinet builds only, and the smaller / larger builds are kept (#50)', { timeout: 300_000 }, async () => {
     const r = await configure({ allowCutCabinets: false });
     expect(r.options.every((o) => !o.cutCabinetSuggested)).toBe(true);
+    // Every build is whole cabinets already, so nothing is removed — only the "cut to fit" suggestion.
+    const all = await configure({});
+    expect(r.options.length).toBe(all.options.length);
+  });
+
+  it('module type GOB also offers SMD panels (GOB added as coating), never COB (#22)', { timeout: 300_000 }, async () => {
+    const gob = await configure({ moduleType: 'gob' });
+    for (const p of await productsOf(gob.options)) expect(moduleTypeOf(p)).not.toBe('cob');
   });
 
   it('required ratio → every build is within ±3% of it', { timeout: 300_000 }, async () => {

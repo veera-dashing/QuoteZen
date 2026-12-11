@@ -140,7 +140,9 @@ type LcdScreen = QuoteWithChildren['lcdScreens'][number];
 export const ledMetalworkSummary = (s: QuoteWithChildren['ledScreens'][number]): string | null => {
   const parts = s.costBreakdown
     .filter((l) => l.category === 'frame_trim' && !/^GOB/i.test(l.lineLabel) && Number(l.sell ?? 0) > 0)
-    .map((l) => l.lineLabel);
+    // Frame names in the catalogue can carry client names ("… (Johnny Bigg)"), so the client PDF says
+    // just "Frame" until generic frame descriptions exist (#62).
+    .map((l) => (/^Frame\b/i.test(l.lineLabel) ? 'Frame' : l.lineLabel));
   const note = s.frameNote?.trim();
   const items = parts.join(', ');
   if (!items && !note) return null;
@@ -218,10 +220,10 @@ export const buildBom = (
   showCost: boolean,
   ratios?: readonly ScreenRatioRow[],
 ): BomScreen[] => {
-  const descriptions = new Map(buildDescriptions(quote, ratios).map((d) => [d.screenId, d.description]));
+  const descriptions = new Map(buildDescriptions(quote, ratios).map((d) => [`${d.type}:${d.screenId}`, d.description]));
   return quote.ledScreens.map((s) => ({
     screenId: s.id.toString(),
-    description: descriptions.get(s.id.toString()) ?? (s.screenName ?? 'LED screen'),
+    description: descriptions.get(`led:${s.id.toString()}`) ?? (s.screenName ?? 'LED screen'),
     components: [
       ...(s.ledProduct ? [{ type: 'led_panel', name: s.ledProduct.model, qty: s.qty, unitCost: null, unitSell: null }] : []),
       ...(s.frame ? [{ type: 'frame', name: s.frame.name, qty: 1, unitCost: showCost ? dec(s.frame.price) : null, unitSell: null }] : []),
@@ -321,7 +323,7 @@ const buildSiteContext = (quote: QuoteWithChildren): Record<string, string> | nu
   if (quote.endCustomer) ctx.endCustomer = quote.endCustomer;
   if (quote.siteAddress) ctx.siteAddress = quote.siteAddress;
   // Feedback #6 — airside / landside now lives on each screen; the quote value is kept for old quotes only.
-  if (quote.airsideLandside) ctx.airsideLandside = quote.airsideLandside;
+  if (quote.airsideLandside && ![...quote.ledScreens, ...quote.lcdScreens].some((s) => s.airsideLandside)) ctx.airsideLandside = quote.airsideLandside;
   if (quote.powerDataAvailable) ctx.powerDataAvailable = quote.powerDataAvailable;
   if (quote.windowFacing != null) ctx.windowFacing = quote.windowFacing ? 'Yes' : 'No';
   // Intake form v2 — account exec.
@@ -412,6 +414,8 @@ export const buildPmHandoff = (quote: QuoteWithChildren) => ({
     labourHours: dec(s.labourHours),
     installMethod: s.installMethod?.name ?? null,
     serviceAccess: s.serviceAccess ?? null,
+    // Feedback #46 — the service type the screen was chosen for (front / rear / either).
+    serviceType: s.serviceType ?? null,
     // AA1 — recess/cavity depth (mm); omitted (null) when not captured.
     recessDepthMm: s.recessDepthMm ?? null,
     // AA1 — sun exposure at this screen's position; omitted (null) when not captured.

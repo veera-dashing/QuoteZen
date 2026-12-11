@@ -28,7 +28,7 @@ describe('#59 ledMetalworkSummary (pure)', () => {
       ],
       'Powder-coat black',
     );
-    expect(ledMetalworkSummary(s)).toBe('Frame — Box frame, Back cover; Powder-coat black');
+    expect(ledMetalworkSummary(s)).toBe('Frame, Back cover; Powder-coat black');
   });
   it('is null when the screen has no metalwork', () => {
     expect(ledMetalworkSummary(screenWith([{ lineLabel: 'Frame (none)', category: 'frame_trim', sell: 0 }]))).toBeNull();

@@ -339,7 +339,7 @@ export default function QuotesList() {
                       )}
                     </td>
                     <td className="cell-num">
-                      {q.currency?.code ?? ''} {Number(q.grandTotal).toLocaleString()}
+                      {q.currency?.code ?? ''} {Math.round(Number(q.grandTotal)).toLocaleString()}
                       <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
                         {q.requestedShippingDate
                           ? `Install start ${new Date(q.requestedShippingDate).toLocaleDateString()}`

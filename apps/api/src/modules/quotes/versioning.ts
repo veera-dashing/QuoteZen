@@ -1,5 +1,5 @@
 import { prisma } from '@quotezen/db';
-import type { Prisma } from '@quotezen/db';
+import { Prisma } from '@quotezen/db';
 import type { PricingConfig } from '@quotezen/calc';
 import type { DiscountScope } from '@quotezen/shared';
 import { recordAudit } from '../../services/audit.js';
@@ -230,10 +230,10 @@ export const createVersion = async (
  */
 export const rerunQuote = async (actor: Actor, quoteId: bigint) => {
   const before = await getQuote(quoteId);
-  const oldTotal = before.grandTotal.toString();
+  const oldTotal = Math.round(Number(before.grandTotal)).toLocaleString('en-AU');
   const recomputed = await recomputeQuote(actor.id, quoteId);
-  const newTotal = recomputed.grandTotal.toString();
-  const label = `Re-run — grand total ${oldTotal} -> ${newTotal}`;
+  const newTotal = Math.round(Number(recomputed.grandTotal)).toLocaleString('en-AU');
+  const label = `Re-run — grand total $${oldTotal} -> $${newTotal}`;
   return createVersion(actor, quoteId, label);
 };
 
@@ -306,36 +306,30 @@ export const diffVersions = async (quoteId: bigint, a: number, b: number): Promi
 };
 
 // ── Rollback (restore a prior snapshot as a new version) ────────────────────────
-interface SnapScreen {
-  screenName?: string | null;
-  ledProductId?: string | null;
-  qty?: number;
-  desiredWidthMm?: number | null;
-  desiredHeightMm?: number | null;
-  rotateCabinets?: boolean;
-  gobId?: string | null;
-  frameId?: string | null;
-  trimId?: string | null;
-  hangingBarId?: string | null;
-  engineeringId?: string | null;
-  installMethodId?: string | null;
-  freightOptionId?: string | null;
-  warrantyId?: string | null;
-  serviceHoursId?: string | null;
-  accessEquipmentId?: string | null;
-  resolutionWpx?: number | null;
-  resolutionHpx?: number | null;
-  weightKg?: string | null;
-  labourHours?: string | null;
-  freightKg?: string | null;
-  priceScreenMediaplayer?: string | null;
-  priceFrameTrim?: string | null;
-  priceServices?: string | null;
-  priceTotal?: string | null;
-  elementAdjustments?: unknown; // Feedback #44
-  components?: Array<Record<string, unknown>>;
-  costBreakdown?: Array<Record<string, unknown>>;
-}
+type SnapRow = Record<string, unknown>;
+type SnapScreen = SnapRow & { components?: SnapRow[]; costBreakdown?: SnapRow[] };
+
+/**
+ * The scalar columns of one snapshot row, ready to re-create it: every column the model has (from
+ * Prisma's field list) except the row id, its parent link and timestamps. Ids / FKs come back as
+ * BigInt; a JSON column that was null is written as DbNull.
+ */
+const restoreColumns = (
+  row: Record<string, unknown>,
+  fieldEnum: Record<string, string>,
+  skip: readonly string[],
+  jsonFields: readonly string[] = [],
+): Record<string, unknown> => {
+  const out: Record<string, unknown> = {};
+  for (const f of Object.values(fieldEnum)) {
+    if (f === 'id' || f === 'createdAt' || f === 'updatedAt' || skip.includes(f) || !(f in row)) continue;
+    const v = row[f];
+    if (jsonFields.includes(f)) out[f] = v == null ? Prisma.DbNull : v;
+    else if (v != null && /Id$/.test(f)) out[f] = BigInt(v as string);
+    else out[f] = v;
+  }
+  return out;
+};
 
 const bid = (v: unknown): bigint | null => (v === null || v === undefined ? null : BigInt(v as string));
 
@@ -347,66 +341,42 @@ export const rollbackToVersion = async (actor: Actor, quoteId: bigint, revisionN
     locationId?: string | null;
     resellerMarkup?: string;
     ledScreens?: SnapScreen[];
+    lcdScreens?: Array<Record<string, unknown> & { items?: Array<Record<string, unknown>> }>;
     licences?: Array<{ licenceComponentId?: string | null; screenType: string; tier: string; qty: number; isInteractive: boolean }>;
   };
 
   await prisma.$transaction(async (tx) => {
     // Replace the live screen tree with the snapshot's (history stays in quote_revisions).
     await tx.quoteLedScreen.deleteMany({ where: { quoteId } });
+    await tx.quoteLcdScreen.deleteMany({ where: { quoteId } });
     await tx.quoteLicence.deleteMany({ where: { quoteId } });
 
+    // Restore EVERY saved column of each screen and its child rows from the snapshot (not a hand-kept
+    // field list, which silently dropped newer fields — airside, spaces, element adjustments, line
+    // discounts, …). LCD screens are restored too.
     for (const s of snap.ledScreens ?? []) {
       await tx.quoteLedScreen.create({
         data: {
+          ...(restoreColumns(s, Prisma.QuoteLedScreenScalarFieldEnum, ['quoteId'], ['intakeAnswers', 'elementAdjustments']) as object),
           quoteId,
-          screenName: s.screenName ?? null,
-          ledProductId: bid(s.ledProductId),
-          qty: s.qty ?? 1,
-          desiredWidthMm: s.desiredWidthMm ?? null,
-          desiredHeightMm: s.desiredHeightMm ?? null,
-          rotateCabinets: s.rotateCabinets ?? false,
-          gobId: bid(s.gobId),
-          frameId: bid(s.frameId),
-          trimId: bid(s.trimId),
-          hangingBarId: bid(s.hangingBarId),
-          engineeringId: bid(s.engineeringId),
-          installMethodId: bid(s.installMethodId),
-          freightOptionId: bid(s.freightOptionId),
-          warrantyId: bid(s.warrantyId),
-          serviceHoursId: bid(s.serviceHoursId),
-          accessEquipmentId: bid(s.accessEquipmentId),
-          resolutionWpx: s.resolutionWpx ?? null,
-          resolutionHpx: s.resolutionHpx ?? null,
-          weightKg: s.weightKg ?? null,
-          labourHours: s.labourHours ?? null,
-          freightKg: s.freightKg ?? null,
-          priceScreenMediaplayer: s.priceScreenMediaplayer ?? null,
-          priceFrameTrim: s.priceFrameTrim ?? null,
-          priceServices: s.priceServices ?? null,
-          priceTotal: s.priceTotal ?? null,
-          // Feedback #44 — element price adjustments roll back with the screen.
-          ...(s.elementAdjustments ? { elementAdjustments: s.elementAdjustments as Prisma.InputJsonValue } : {}),
           components: {
-            create: (s.components ?? []).map((c) => ({
-              componentType: c.componentType as never,
-              controllerId: bid(c.controllerId),
-              ledPeripheralId: bid(c.ledPeripheralId),
-              mediaplayerId: bid(c.mediaplayerId),
-              peripheralId: bid(c.peripheralId),
-              qty: (c.qty as number) ?? 1,
-              unitCostSnapshot: (c.unitCostSnapshot as string) ?? null,
-              unitSellSnapshot: (c.unitSellSnapshot as string) ?? null,
-            })),
+            create: (s.components ?? []).map((c) => restoreColumns(c, Prisma.QuoteLedComponentScalarFieldEnum, ['quoteLedScreenId']) as never),
           },
           costBreakdown: {
-            create: (s.costBreakdown ?? []).map((l) => ({
-              lineLabel: l.lineLabel as string,
-              category: (l.category as string) ?? null,
-              cost: (l.cost as string) ?? null,
-              sell: (l.sell as string) ?? null,
-            })),
+            create: (s.costBreakdown ?? []).map((l) => restoreColumns(l, Prisma.QuoteLedCostBreakdownScalarFieldEnum, ['quoteLedScreenId']) as never),
           },
-        },
+        } as never,
+      });
+    }
+    for (const s of snap.lcdScreens ?? []) {
+      await tx.quoteLcdScreen.create({
+        data: {
+          ...(restoreColumns(s, Prisma.QuoteLcdScreenScalarFieldEnum, ['quoteId'], ['elementAdjustments']) as object),
+          quoteId,
+          items: {
+            create: (s.items ?? []).map((i) => restoreColumns(i, Prisma.QuoteLcdItemScalarFieldEnum, ['quoteLcdScreenId']) as never),
+          },
+        } as never,
       });
     }
     for (const l of snap.licences ?? []) {

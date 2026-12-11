@@ -52,6 +52,8 @@ describe('module type (#22, #34)', () => {
     expect(matchesModuleType(gob, 'smd')).toBe(false);
     expect(matchesModuleType(gob, 'gob')).toBe(true);
     expect(matchesModuleType(smd, 'cob')).toBe(false);
+    expect(matchesModuleType(smd, 'gob')).toBe(true); // GOB can be added to an SMD panel (#22)
+    expect(matchesModuleType({ isCob: true, gobIncluded: false }, 'gob')).toBe(false);
     expect(matchesModuleType(gob, 'any')).toBe(true);
   });
 });

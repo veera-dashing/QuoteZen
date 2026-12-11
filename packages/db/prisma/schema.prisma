@@ -1140,6 +1140,10 @@ model QuoteLedScreen {
   airsideLandside     String?  @map("airside_landside")
   /** Feedback #44 — fixed $ adjustments per element ({ frame: -500 }), PER UNIT, added after pricing. */
   elementAdjustments  Json?    @map("element_adjustments")
+  /** Feedback #46 / #22 / #50 — the requirements this screen was chosen with, kept for re-edit. */
+  serviceType         String?  @map("service_type")
+  moduleType          String?  @map("module_type")
+  allowCutCabinets    Boolean? @map("allow_cut_cabinets")
   /** AA5 — shared-device ratio for THIS screen: N players … (paired with sharedDeviceScreens). */
   sharedDevicePlayers Int?     @map("shared_device_players")
   /** AA5 — … per M screens (paired with sharedDevicePlayers). */

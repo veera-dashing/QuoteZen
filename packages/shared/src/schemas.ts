@@ -203,6 +203,10 @@ export const ledScreenSchema = z.object({
   desiredWidthMm: z.coerce.number().positive().optional(),
   desiredHeightMm: z.coerce.number().positive().optional(),
   rotateCabinets: z.boolean().default(false),
+  /** Feedback #46 / #22 / #50 — requirements the screen was chosen with (kept for re-edit; not priced). */
+  serviceType: z.enum(['either', 'front', 'rear']).optional(),
+  moduleType: z.enum(['any', 'smd', 'gob', 'cob']).optional(),
+  allowCutCabinets: z.boolean().optional(),
   /** AA1 — recess/cavity depth in mm (site-prep detail; descriptive, not priced). */
   recessDepthMm: z.coerce.number().int().nonnegative().optional(),
   /** AA1 — sun exposure at this screen's position: None / Indirect / Direct (descriptive, not priced). */

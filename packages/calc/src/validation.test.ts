@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { canFinalise, validateScreen, validateLcdScreen } from './validation.js';
 
 describe('validateScreen', () => {
-  it('requires GOB when pitch < 2.5mm and none selected (error, blocks finalise)', () => {
+  it('requires GOB when pitch < 2.5mm and none selected (warning — does not block finalise)', () => {
     const f = validateScreen({ pixelPitchMm: 1.8, gobSelected: false });
-    expect(f.find((x) => x.rule === 'GOB_REQUIRED')?.severity).toBe('error');
-    expect(canFinalise(f)).toBe(false);
+    expect(f.find((x) => x.rule === 'GOB_REQUIRED')?.severity).toBe('warning'); // #22 — a recommendation
+    expect(canFinalise(f)).toBe(true);
   });
 
   it('no GOB finding when fine pitch already has GOB', () => {

@@ -307,10 +307,12 @@ export const configureForQuote = async (
 
   // New-flow requirements that are properties of the BUILD: cut cabinets and the required ratio.
   let built = ranked.options;
+  // Feedback #26 / #50 — "whole cabinets only": every build here is already whole cabinets (the fit,
+  // slightly-smaller and slightly-larger sizes), so none is removed; only the "cut a cabinet to hit the
+  // exact size" suggestion is switched off. (Filtering on that flag removed exactly the smaller / larger
+  // whole-cabinet builds #50 asked to keep.)
   if (input.allowCutCabinets === false) {
-    const before = built.length;
-    built = built.filter((o) => !o.cutCabinetSuggested);
-    if (built.length < before) requirementReasons.push(`${before - built.length} option(s) excluded — they need cut cabinets.`);
+    built = built.map((o) => (o.cutCabinetSuggested ? { ...o, cutCabinetSuggested: false } : o));
   }
   if (input.requiredRatio && input.requiredRatio > 0) {
     const before = built.length;
@@ -1094,7 +1096,9 @@ const computeLedScreenPricing = async (
     const baseOverhead = config.freight.standardOverheadAud ?? 595;
     const overheadCostAud = baseOverhead + (hasMediaplayer ? MEDIAPLAYER_CONFIG_COST_AUD : 0);
 
-    const labourRate = config.freight.installLabour ?? 95;
+    // The install method's own hourly rate wins (as on LCD), else the standard install rate.
+    const labourRate =
+      installMethod?.hourlyRateCost != null ? Number(installMethod.hourlyRateCost) : (config.freight.installLabour ?? 95);
     const { rate: hourlyUplift, regionLabel } = await resolveHourlyUplift(quote);
     const install = ledInstall(
       {
@@ -1270,6 +1274,9 @@ export const addLedScreen = async (userId: bigint, quoteId: bigint, input: LedSc
         spaceLeftMm: input.spaceLeftMm ?? null,
         spaceRightMm: input.spaceRightMm ?? null,
         airsideLandside: input.airsideLandside ?? null,
+        serviceType: input.serviceType ?? null,
+        moduleType: input.moduleType ?? null,
+        allowCutCabinets: input.allowCutCabinets ?? null,
         sharedDevicePlayers: input.sharedDevicePlayers ?? null,
         sharedDeviceScreens: input.sharedDeviceScreens ?? null,
         orientation: input.orientation ?? null,
@@ -1429,6 +1436,9 @@ export const duplicateLedScreen = async (userId: bigint, quoteId: bigint, screen
         spaceLeftMm: source.spaceLeftMm,
         spaceRightMm: source.spaceRightMm,
         airsideLandside: source.airsideLandside,
+        serviceType: source.serviceType,
+        moduleType: source.moduleType,
+        allowCutCabinets: source.allowCutCabinets,
         // Feedback #44 — the copy keeps the element price adjustments.
         elementAdjustments: source.elementAdjustments ?? Prisma.DbNull,
         sharedDevicePlayers: source.sharedDevicePlayers,
@@ -1478,6 +1488,7 @@ export const duplicateLedScreen = async (userId: bigint, quoteId: bigint, screen
             category: l.category,
             cost: l.cost,
             sell: l.sell,
+            discountPct: l.discountPct, // the copy keeps per-line discounts (#67)
           })),
         },
       },
@@ -1569,6 +1580,9 @@ export const setLedScreenQty = async (userId: bigint, quoteId: bigint, screenId:
       changes: [{ field: 'qty', oldValue: String(screen.qty), newValue: String(qty) }],
     });
   });
+  // Feedback #30 — a shared controller is split across the screen qty when the screen is priced, so a
+  // qty change must re-price it (otherwise raising the qty charges one controller per screen).
+  if (screen.sharedController && screen.qty !== qty) await updateLedScreen(userId, quoteId, screenId, {});
 };
 
 /**
@@ -1590,9 +1604,12 @@ export const updateLedScreen = async (
   const quote = await getQuote(quoteId); // 404s if the quote is missing
   const screen = await prisma.quoteLedScreen.findFirst({
     where: { id: screenId, quoteId },
-    include: { components: true },
+    include: { components: true, costBreakdown: true },
   });
   if (!screen) throw notFound('LED screen', screenId.toString());
+  const keptDiscounts = new Map(
+    screen.costBreakdown.filter((l) => l.discountPct != null).map((l) => [l.lineLabel, l.discountPct]),
+  );
 
   // Reconstruct the screen's existing product/geometry/component inputs, then overlay the patch.
   // `null` in the patch clears a FK/note; `undefined` (omitted) keeps the current value.
@@ -1674,14 +1691,16 @@ export const updateLedScreen = async (
         marginOverride: pricingInput.marginOverride ?? null,
         cabinetDepthMm: product?.cabinetDepthMm ?? null,
         labourHours: labourHours ? labourHours.toString() : null,
-        labourHoursOverride: input.labourHoursOverride != null ? String(input.labourHoursOverride) : null,
-        sharedController: !!input.sharedController,
+        // The merged values: a PATCH that omits these must not clear them.
+        labourHoursOverride: pricingInput.labourHoursOverride != null ? String(pricingInput.labourHoursOverride) : null,
+        sharedController: !!pricingInput.sharedController,
         freightKg: freightKg !== null ? freightKg.toString() : null,
         priceScreenMediaplayer: totals.screenMediaplayerSell.toString(),
         priceFrameTrim: totals.frameTrimSell.toString(),
         priceServices: totals.servicesSell.toString(),
         priceTotal: unitSell.toString(),
-        // Re-derive the cost breakdown (the priced lines drive the itemised view + margin).
+        // Re-derive the cost breakdown (the priced lines drive the itemised view + margin). A line that
+        // still exists (same label) keeps its per-line discount.
         costBreakdown: {
           deleteMany: {},
           create: lines.map((l) => ({
@@ -1689,6 +1708,7 @@ export const updateLedScreen = async (
             category: l.bucket,
             cost: l.costAud.toString(),
             sell: l.sellAud.toString(),
+            discountPct: keptDiscounts.get(l.label) ?? null,
           })),
         },
       },
@@ -1761,6 +1781,9 @@ export const updateLedScreenFull = async (
         spaceLeftMm: input.spaceLeftMm ?? null,
         spaceRightMm: input.spaceRightMm ?? null,
         airsideLandside: input.airsideLandside ?? null,
+        serviceType: input.serviceType ?? null,
+        moduleType: input.moduleType ?? null,
+        allowCutCabinets: input.allowCutCabinets ?? null,
         sharedDevicePlayers: input.sharedDevicePlayers ?? null,
         sharedDeviceScreens: input.sharedDeviceScreens ?? null,
         orientation: input.orientation ?? null,

@@ -22,7 +22,8 @@ const login = async (email: string) => {
   return res.json().token as string;
 };
 
-// A fine-pitch product (< 2.5mm) without GOB raises a GOB_REQUIRED *error*; a coarse-pitch one is clean.
+// A fine-pitch product (< 2.5mm) without GOB raises a GOB_REQUIRED *warning* (#22 — GOB is a manual
+// choice, so it no longer blocks); a coarse-pitch one is clean. An LCD screen with no display is an error.
 let finePitchProductId: string;
 let coarsePitchProductId: string;
 
@@ -90,8 +91,28 @@ const seedQuoteWithScreen = async (productId: string) => {
   return id;
 };
 
+// An LCD screen with lines but no display panel → LCD_DISPLAY_REQUIRED (error-severity).
+const seedQuoteWithError = async (): Promise<string> => {
+  const created = await app.inject({
+    method: 'POST',
+    url: '/quotes',
+    headers: bearer(salesToken),
+    payload: { jobReference: jobRef(), currencyCode: 'AUD', resellerMarkup: 0 },
+  });
+  expect(created.statusCode).toBe(201);
+  const id = created.json().id as string;
+  const screen = await app.inject({
+    method: 'POST',
+    url: `/quotes/${id}/lcd-screens`,
+    headers: bearer(salesToken),
+    payload: { orientation: 'L', items: [{ itemType: 'bracket', qty: 1, unitCost: 50 }] },
+  });
+  expect(screen.statusCode).toBe(201);
+  return id;
+};
+
 describe('validation engine (P1-15)', () => {
-  it('reports a GOB error for a fine-pitch screen and a clean result for coarse pitch', async () => {
+  it('recommends GOB (warning, not blocking) for a fine-pitch screen; coarse pitch is clean', async () => {
     const errId = await seedQuoteWithScreen(finePitchProductId);
     const errRes = await app.inject({ method: 'GET', url: `/quotes/${errId}/validate`, headers: bearer(salesToken) });
     expect(errRes.statusCode).toBe(200);
@@ -100,9 +121,8 @@ describe('validation engine (P1-15)', () => {
       counts: { error: number };
       screens: Array<{ findings: Array<{ rule: string; severity: string }> }>;
     };
-    expect(errBody.canFinalise).toBe(false);
-    expect(errBody.counts.error).toBeGreaterThanOrEqual(1);
-    expect(errBody.screens.flatMap((s) => s.findings).some((f) => f.rule === 'GOB_REQUIRED' && f.severity === 'error')).toBe(true);
+    expect(errBody.screens.flatMap((s) => s.findings).some((f) => f.rule === 'GOB_REQUIRED' && f.severity === 'warning')).toBe(true);
+    expect(errBody.screens.flatMap((s) => s.findings).some((f) => f.rule === 'GOB_REQUIRED' && f.severity === 'error')).toBe(false);
 
     const cleanId = await seedQuoteWithScreen(coarsePitchProductId);
     const cleanRes = await app.inject({ method: 'GET', url: `/quotes/${cleanId}/validate`, headers: bearer(salesToken) });
@@ -113,7 +133,7 @@ describe('validation engine (P1-15)', () => {
   });
 
   it('blocks non-admin finalisation on an error, but admin can override (audited)', async () => {
-    const id = await seedQuoteWithScreen(finePitchProductId);
+    const id = await seedQuoteWithError();
 
     // Sales cannot approve a quote with an error-severity conflict → 409.
     const blocked = await app.inject({

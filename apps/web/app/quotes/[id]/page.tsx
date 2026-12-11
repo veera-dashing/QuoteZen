@@ -55,6 +55,33 @@ interface LedComponent {
   peripheral?: { name?: string | null } | null;
 }
 
+/** Ratio of the screen as built (from its pixel grid), snapped to a common label when close. */
+const COMMON_RATIOS: Array<[string, number]> = [
+  ['16:9', 16 / 9], ['9:16', 9 / 16], ['4:3', 4 / 3], ['3:4', 3 / 4], ['1:1', 1], ['16:10', 1.6], ['10:16', 0.625],
+  ['21:9', 21 / 9], ['9:21', 9 / 21], ['32:9', 32 / 9], ['9:32', 9 / 32], ['2:1', 2], ['1:2', 0.5], ['3:1', 3], ['1:3', 1 / 3],
+];
+const builtRatioLabel = (wpx: number | null | undefined, hpx: number | null | undefined): string | null => {
+  if (!wpx || !hpx) return null;
+  const r = wpx / hpx;
+  const near = COMMON_RATIOS.find(([, v]) => Math.abs(r - v) / v <= 0.02);
+  return near ? near[0] : r >= 1 ? `${r.toFixed(2)}:1` : `1:${(1 / r).toFixed(2)}`;
+};
+/** Size of the screen as built (pixels × pitch); falls back to the requested opening. */
+const builtSizeLabel = (s: {
+  resolutionWpx: number | null; resolutionHpx: number | null;
+  desiredWidthMm?: number | null; desiredHeightMm?: number | null;
+  ledProduct?: { pixelPitchH?: string | number | null; pixelPitchV?: string | number | null } | null;
+}): string => {
+  const ph = Number(s.ledProduct?.pixelPitchH ?? 0);
+  const pv = Number(s.ledProduct?.pixelPitchV ?? s.ledProduct?.pixelPitchH ?? 0);
+  if (s.resolutionWpx && s.resolutionHpx && ph > 0 && pv > 0) {
+    return `${Math.round(s.resolutionWpx * ph)}×${Math.round(s.resolutionHpx * pv)}mm`;
+  }
+  return Number(s.desiredWidthMm) > 0 && Number(s.desiredHeightMm) > 0
+    ? `${Math.round(Number(s.desiredWidthMm))}×${Math.round(Number(s.desiredHeightMm))}mm (opening)`
+    : '';
+};
+
 /** Human name for a stored component row, from whichever joined catalogue row is present. */
 const ledComponentName = (c: LedComponent): string =>
   c.controller?.name ?? c.ledPeripheral?.name ?? c.mediaplayer?.name ?? c.peripheral?.name ?? '—';
@@ -77,6 +104,7 @@ interface LedScreen {
   spaceAroundScreenMm?: number | null; // space around this screen (mm)
   spaceTopMm?: number | null; spaceBottomMm?: number | null; spaceLeftMm?: number | null; spaceRightMm?: number | null; // #37
   airsideLandside?: string | null; // #6 — per screen
+  serviceType?: string | null; moduleType?: string | null; allowCutCabinets?: boolean | null; // #46 / #22 / #50
   sharedDevicePlayers?: number | null; sharedDeviceScreens?: number | null; // AA5 — ratio for this screen
   // The attached LED product (model) + its manufacturer, for the "Manufacturer - Model" row label.
   ledProduct?: { model: string; isCob?: boolean | null; gobIncluded?: boolean | null; pixelPitchH?: string | number | null; brightnessNits?: number | null; manufacturer?: { name: string } | null } | null;
@@ -383,6 +411,16 @@ function QuoteWizardInner() {
 
 // Feedback #70 — money is shown in whole dollars only (no cents) everywhere on the quote. Display only:
 // stored values and inputs keep their full precision.
+/** Field names that hold money — their values are shown as whole dollars in raw/diff views (#70). */
+const MONEY_KEY = /(total|sell|price|cost|amount|aud|fee|discounted)$/i;
+const wholeIfMoney = (key: string | null | undefined, v: unknown): unknown =>
+  key && MONEY_KEY.test(key) && v !== null && v !== '' && (typeof v === 'number' || typeof v === 'string') && Number.isFinite(Number(v))
+    ? Math.round(Number(v))
+    : v;
+/** JSON.stringify that shows money fields in whole dollars. */
+const jsonWholeDollars = (v: unknown, indent?: number): string =>
+  JSON.stringify(v, (k, val: unknown) => wholeIfMoney(k, val), indent);
+
 function dollars(value: string | number | null | undefined): string {
   return Math.round(Number(value ?? 0)).toLocaleString();
 }
@@ -1091,7 +1129,7 @@ function DetailsStep({ quote, part, onChange }: { quote: Quote | null; part: 'cu
             them. Deliberately not danger-red — nothing here is stopping the user. */}
         {jobReference && detailsIncomplete && (isCustomer ? !clientId : !locationId) && (
           <span className="muted" style={{ alignSelf: 'center' }}>
-            Still to add before approval: {isCustomer ? 'client' : 'location'}. You can save now and finish later.
+            Not added yet: {isCustomer ? 'client' : 'location'}. You can save now and add it later.
           </span>
         )}
       </div>
@@ -1920,9 +1958,14 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     editScreen?.sunExposure ?? (editScreen?.intakeAnswers?.directSunlight === 'Yes' ? 'Direct' : ''),
   );
   // New-flow screen requirements (feedback 01/12) — filters for the screen finder.
-  const [serviceType, setServiceType] = useState<'either' | 'front' | 'rear'>('either'); // #46
-  const [moduleType, setModuleType] = useState<'any' | 'smd' | 'gob' | 'cob'>('any'); // #22, #34
-  const [allowCut, setAllowCut] = useState(true); // #26, #50
+  // #46 / #22 / #50 — the requirements are saved on the screen, so a re-edit restores them.
+  const [serviceType, setServiceType] = useState<'either' | 'front' | 'rear'>(
+    (['front', 'rear'].includes(editScreen?.serviceType ?? '') ? editScreen!.serviceType : 'either') as 'either' | 'front' | 'rear',
+  ); // #46
+  const [moduleType, setModuleType] = useState<'any' | 'smd' | 'gob' | 'cob'>(
+    (['smd', 'gob', 'cob'].includes(editScreen?.moduleType ?? '') ? editScreen!.moduleType : 'any') as 'any' | 'smd' | 'gob' | 'cob',
+  ); // #22, #34
+  const [allowCut, setAllowCut] = useState(editScreen?.allowCutCabinets ?? true); // #26, #50
   const [wallSubstrate, setWallSubstrate] = useState(editScreen?.wallSubstrate ?? '');
   const [controllerLocation, setControllerLocation] = useState(editScreen?.controllerLocation ?? '');
   const [spaceAroundScreenMm, setSpaceAroundScreenMm] = useState(editScreen?.spaceAroundScreenMm != null ? String(editScreen.spaceAroundScreenMm) : '');
@@ -2084,6 +2127,15 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     coatingDefaulted.current = true;
     setSelectedOpts((prev) => (prev.coatingId ? prev : { ...prev, coatingId: String(row.id) }));
   }, [optionRows, editScreen, clientWantsCoating, selectedIsCob, selectedGobIncluded]);
+
+  // Feedback #22 — Module type "GOB" on a standard SMD panel means GOB is added: set "GOB required"
+  // to Yes when that panel is chosen (the user can still change it).
+  useEffect(() => {
+    if (moduleType !== 'gob' || !productId || selectedIsCob || selectedGobIncluded) return;
+    const row = protectiveCoatingRow(optionRows.coatingId);
+    if (!row) return;
+    setSelectedOpts((prev) => (prev.coatingId ? prev : { ...prev, coatingId: String(row.id) }));
+  }, [moduleType, productId, selectedIsCob, selectedGobIncluded, optionRows]);
 
   const freightDefaulted = useRef(false);
   useEffect(() => {
@@ -2330,6 +2382,10 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       ...(ledOrientation ? { orientation: ledOrientation } : {}),
       ...(aspectRatioId ? { aspectRatioId: Number(aspectRatioId) } : {}),
       components: componentPayload(),
+      // #46 / #22 / #50 — kept on the screen so a re-edit restores them (not priced).
+      serviceType,
+      moduleType,
+      allowCutCabinets: allowCut,
       // Options & services FKs (only the selected ones).
       ...optionFks,
       backCover,
@@ -2588,18 +2644,16 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       // Protective coating is a yes/no on the screen, defaulted from the client's standing
       // requirement. It still writes the catalogue FK, so pricing is unchanged.
       <div key={t.key}>
-        <label title={`${PROTECTIVE_COATING} — priced per m² from the coating catalogue`}>
-          Protective coating
-        </label>
-        <input
-          type="checkbox"
-          checked={selectedGobIncluded || (!selectedIsCob && !!selectedOpts.coatingId)}
+        {/* Feedback #34 — "GOB required" Yes / No. It adds the protective-coating (GOB) line, priced per m². */}
+        <label>GOB required</label>
+        <SearchSelect
+          value={selectedGobIncluded || (!selectedIsCob && !!selectedOpts.coatingId) ? 'yes' : 'no'}
           disabled={selectedIsCob || selectedGobIncluded}
-          onChange={(e) => {
+          onChange={(v) => {
             const row = protectiveCoatingRow(optionRows.coatingId);
-            setSelectedOpts((p) => ({ ...p, coatingId: e.target.checked && row ? String(row.id) : '' }));
+            setSelectedOpts((p) => ({ ...p, coatingId: v === 'yes' && row ? String(row.id) : '' }));
           }}
-          style={{ width: 'auto' }}
+          options={[{ value: 'no', label: 'No' }, { value: 'yes', label: 'Yes' }]}
         />
         {selectedGobIncluded ? (
           <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
@@ -2738,7 +2792,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           </div>
           {/* Feedback #22 / #34 — module type is chosen by hand (GOB is no longer suggested automatically). */}
           <div>
-            <label title="SMD is the standard LED; GOB adds a protective glue layer; COB is the most robust">Module type</label>
+            <label title="SMD is the standard LED. GOB adds a protective glue layer (built in, or added to an SMD panel). COB is the most robust">Module type</label>
             <SearchSelect value={moduleType} onChange={(v) => setModuleType(v as 'any' | 'smd' | 'gob' | 'cob')}
               options={[{ value: 'any', label: 'Any' }, { value: 'smd', label: 'Standard (SMD)' }, { value: 'gob', label: 'GOB' }, { value: 'cob', label: 'COB' }]} />
           </div>
@@ -3550,7 +3604,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                         </tr>
                         <tr><td className="muted">Tolerance</td><td>{toleranceLabel(t)}</td></tr>
                         <tr><td className="muted">Installed price</td><td>{installedPrice(t.productId, t.rotated)}</td></tr>
-                        <tr><td className="muted">Supply sell</td><td>${t.supplySellAud}</td></tr>
+                        <tr><td className="muted">Supply sell</td><td>${dollars(t.supplySellAud)}</td></tr>
                         {getRole() === 'admin' && (
                           <>
                             <tr><td className="muted">Supply cost</td><td>{t.supplyCostAud ? `$${dollars(t.supplyCostAud)}` : '—'}</td></tr>
@@ -4623,19 +4677,17 @@ function LedOptionsEditor({ quote, screen, onChange }: { quote: Quote; screen: L
     <div key={t.key}>
       {t.key === 'coatingId' ? (
         <>
-          <label title={`${PROTECTIVE_COATING} — priced per m² from the coating catalogue`}>
-            Protective coating
-          </label>
-          <input
-            type="checkbox"
-            checked={screenGobIncluded || (!screenIsCob && !!selected.coatingId)}
+          {/* Feedback #34 — "GOB required" Yes / No (the protective-coating / GOB line). */}
+          <label>GOB required</label>
+          <SearchSelect
+            value={screenGobIncluded || (!screenIsCob && !!selected.coatingId) ? 'yes' : 'no'}
             disabled={!canWrite || screenIsCob || screenGobIncluded}
-            onChange={(e) => {
+            onChange={(v) => {
               const row = protectiveCoatingRow(optionRows.coatingId);
-              setSelected((p) => ({ ...p, coatingId: e.target.checked && row ? String(row.id) : '' }));
+              setSelected((p) => ({ ...p, coatingId: v === 'yes' && row ? String(row.id) : '' }));
               setSaved(false);
             }}
-            style={{ width: 'auto' }}
+            options={[{ value: 'no', label: 'No' }, { value: 'yes', label: 'Yes' }]}
           />
           {screenGobIncluded ? (
             <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
@@ -5309,7 +5361,8 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
     setExpanded(null);
     if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
   };
-  const cancelEdit = () => setEditing(null);
+  // Cancel goes through the unsaved-changes guard too, so edits are never dropped silently (#41 / #58).
+  const cancelEdit = () => unsaved.guard(() => setEditing(null));
 
   // Feedback #41 / #57 / #49 / #66 — switching screen, adding a new one or cloning goes through the
   // unsaved-changes guard, so edits on the open screen are never silently dropped.
@@ -5512,12 +5565,10 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                 {/* Feedback #64 — size, pixel pitch, brightness and ratio (orientation not needed). */}
                 <span className="muted">
                   {[
-                    Number(s.desiredWidthMm) > 0 && Number(s.desiredHeightMm) > 0
-                      ? `${Math.round(Number(s.desiredWidthMm))}×${Math.round(Number(s.desiredHeightMm))}mm`
-                      : '',
+                    builtSizeLabel(s),
                     s.ledProduct?.pixelPitchH != null ? `${Number(s.ledProduct.pixelPitchH)}mm pitch` : '',
                     s.ledProduct?.brightnessNits ? `${s.ledProduct.brightnessNits.toLocaleString()} nits` : '',
-                    s.aspectRatio?.ratioLabel ?? '',
+                    builtRatioLabel(s.resolutionWpx, s.resolutionHpx) ?? s.aspectRatio?.ratioLabel ?? '',
                     s.resolutionWpx && s.resolutionHpx ? `${s.resolutionWpx}×${s.resolutionHpx}px` : '',
                   ].filter(Boolean).join(' · ')}
                 </span>
@@ -6147,7 +6198,8 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
   const [overrideBusy, setOverrideBusy] = useState(false);
   const role = getRole();
   const isAdmin = role === 'admin';
-  const canPrice = role === 'admin' || role === 'sales';
+  // Same roles the API lets price a quote (write: admin, sales, director, manager). Cost / margin stay admin-only.
+  const canPrice = role !== 'viewer';
   const canWrite = role !== 'viewer';
 
   // ── Discount override (set HERE, at the end, once the final figure is known) ────────────────────
@@ -6612,10 +6664,10 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
   const cur = quote.currency?.code ?? '';
 
   // Compact, readable string for a snapshot value; null/undefined → "—" (rendered muted).
-  const fmtVal = (v: unknown): string => {
+  const fmtVal = (v: unknown, path?: string): string => {
     if (v === null || v === undefined) return '—';
-    if (typeof v === 'object') return JSON.stringify(v);
-    return String(v);
+    if (typeof v === 'object') return jsonWholeDollars(v);
+    return String(wholeIfMoney(path?.split('.').pop(), v));
   };
   const vlabel = (v: Version) => `v${v.revisionNo} — ${v.label ?? new Date(v.createdAt).toLocaleString()}`;
   const versionOpts = versions.map((v) => ({ value: String(v.revisionNo), label: vlabel(v) }));
@@ -6989,7 +7041,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
         )}
         {summary && (
           <pre style={{ marginTop: 14, background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 8, padding: 12, overflowX: 'auto', fontSize: 12 }}>
-            {JSON.stringify(summary, null, 2)}
+            {jsonWholeDollars(summary, 2)}
           </pre>
         )}
       </div>
@@ -7493,8 +7545,8 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
                           return (
                             <tr key={`${d.path}-${i}`} style={bg ? { background: bg } : undefined}>
                               <td><code style={{ fontSize: 12 }}>{d.path}</code></td>
-                              <td className={d.from === null || d.from === undefined ? 'muted' : undefined}>{fmtVal(d.from)}</td>
-                              <td className={d.to === null || d.to === undefined ? 'muted' : undefined}>{fmtVal(d.to)}</td>
+                              <td className={d.from === null || d.from === undefined ? 'muted' : undefined}>{fmtVal(d.from, d.path)}</td>
+                              <td className={d.to === null || d.to === undefined ? 'muted' : undefined}>{fmtVal(d.to, d.path)}</td>
                             </tr>
                           );
                         })}
@@ -7513,7 +7565,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
         {audit.length === 0 && <p className="muted">No history yet.</p>}
         {audit.slice(0, 30).map((a) => (
           <div className="audit-line" key={a.id}>
-            <b>{a.action}</b> {a.fieldName ? `· ${a.fieldName}: ${a.oldValue ?? '∅'} → ${a.newValue ?? '∅'}` : ''}{' '}
+            <b>{a.action}</b> {a.fieldName ? `· ${a.fieldName}: ${String(wholeIfMoney(a.fieldName, a.oldValue) ?? '∅')} → ${String(wholeIfMoney(a.fieldName, a.newValue) ?? '∅')}` : ''}{' '}
             <span>· {a.user?.name ?? 'system'} · {new Date(a.changedAt).toLocaleString()}</span>
           </div>
         ))}
