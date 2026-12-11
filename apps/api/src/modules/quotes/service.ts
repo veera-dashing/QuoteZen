@@ -1515,6 +1515,23 @@ export const setElementAdjustments = async (
     if (v == null || v === 0) delete next[k];
     else next[k] = Math.round(v * 100) / 100;
   }
+  // A cut can't take the screen's price below $0 (a negative screen would silently reduce the others).
+  const full = await getQuote(quoteId);
+  const ovMap = overrideMap(await listOverrides(quoteId));
+  const led = kind === 'led' ? full.ledScreens.find((x) => x.id === screenId) : undefined;
+  const lcd = kind === 'lcd' ? full.lcdScreens.find((x) => x.id === screenId) : undefined;
+  const after = led
+    ? ledScreenDiscountedSell(ovMap, { ...led, elementAdjustments: next })
+    : lcd
+      ? lcdScreenDiscountedSell({ ...lcd, elementAdjustments: next })
+      : d(0);
+  if (after.lessThan(0)) {
+    throw new AppError(
+      'validation_error',
+      `These adjustments would take the screen price below $0 (to $${Math.round(after.toNumber())}).`,
+      { screenTotal: after.toString() },
+    );
+  }
   const value = Object.keys(next).length > 0 ? (next as Prisma.InputJsonValue) : Prisma.DbNull;
   await prisma.$transaction(async (tx) => {
     if (kind === 'led') await tx.quoteLedScreen.update({ where: { id: screenId }, data: { elementAdjustments: value } });

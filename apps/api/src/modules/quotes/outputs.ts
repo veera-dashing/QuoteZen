@@ -8,6 +8,7 @@ import {
 } from '@quotezen/calc';
 import { prisma } from '@quotezen/db';
 import type { QuoteWithChildren } from './repository.js';
+import { elementAdjustments } from './service.js';
 
 /** Load the screen-ratio lookup so descriptions can use the named ratio (e.g. 9:16) not raw gcd. */
 export const loadRatios = async (): Promise<ScreenRatioRow[]> =>
@@ -205,6 +206,8 @@ export interface BomScreen {
   description: string;
   components: BomComponent[];
   costLines: Array<{ label: string; category: string | null; cost: string | null; sell: string | null }>;
+  /** Feedback #44 — fixed $ price adjustments per element (per unit), e.g. { frame: -500 }. */
+  adjustments: Record<string, number>;
 }
 
 const componentName = (c: QuoteWithChildren['ledScreens'][number]['components'][number]): string =>
@@ -242,6 +245,7 @@ export const buildBom = (
       cost: showCost ? dec(l.cost) : null,
       sell: dec(l.sell),
     })),
+    adjustments: elementAdjustments(s),
   }));
 };
 
@@ -261,6 +265,7 @@ export const buildSolutionSummary = (quote: QuoteWithChildren, showCost: boolean
     installMethod: s.installMethod?.name ?? null,
     priceTotal: dec(s.priceTotal),
     costTotal: showCost ? dec(s.priceScreenMediaplayer) : null,
+    priceAdjustments: elementAdjustments(s), // #44 — per unit, on top of priceTotal
   })),
   lcdScreens: quote.lcdScreens.map((s) => ({
     name: s.screenName,
@@ -269,6 +274,7 @@ export const buildSolutionSummary = (quote: QuoteWithChildren, showCost: boolean
     installMethod: s.installMethod?.name ?? null,
     priceTotal: dec(s.priceTotal),
     costTotal: showCost ? dec(s.priceScreenMediaplayer) : null,
+    priceAdjustments: elementAdjustments(s), // #44 — whole screen, on top of priceTotal
     // Order list (tab B56): what to procure for this display.
     orderList: lcdOrderList(s),
   })),
@@ -379,7 +385,8 @@ const buildCommercial = (quote: QuoteWithChildren): Record<string, string> | nul
   if (quote.budgetAud != null) c.budgetAud = dec(quote.budgetAud);
   if (quote.tenureMonths != null) c.tenureMonths = `${quote.tenureMonths} month${quote.tenureMonths === 1 ? '' : 's'}`;
   if (quote.clientMustHaves) c.clientMustHaves = quote.clientMustHaves;
-  if (quote.needsSolutionsEngineer != null) c.needsSolutionsEngineer = quote.needsSolutionsEngineer ? 'Yes' : 'No';
+  // #12 — the question is hidden in the form, so only a real Yes is shown.
+  if (quote.needsSolutionsEngineer) c.needsSolutionsEngineer = 'Yes';
   return Object.keys(c).length > 0 ? c : null;
 };
 

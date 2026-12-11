@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { api, clearToken, getRole, getToken, type Role } from '@/lib/api';
+import { api, clearToken, getRole, getToken, loginPath, type Role } from '@/lib/api';
 import type { TableDef } from '@/lib/types';
 import ThemeToggle from '@/components/ThemeToggle';
 import ChangePasswordButton from '@/components/ChangePasswordDialog';
@@ -33,7 +33,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!getToken()) {
-      router.replace('/login');
+      router.replace(loginPath()); // back to this page after signing in
       return;
     }
     const r = getRole();

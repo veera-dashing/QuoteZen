@@ -91,12 +91,61 @@ export function UnsavedGuardProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [dirty]);
 
+  // Set while a guarded action runs after the user chose to leave, so it isn't intercepted again.
+  const bypass = useRef(false);
+
+  // Browser Back: with unsaved changes, keep one extra history entry for this page. Pressing Back
+  // pops it (same page, nothing changes), and we put it back and ask first. "Leave" then goes back
+  // past it. The entry copies Next.js's own history state so its router treats it as this page.
+  // Only one extra entry per page visit (dirty can flip on and off while editing).
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const extraEntry = useRef(false);
+  useEffect(() => {
+    if (!dirty || extraEntry.current) return;
+    window.history.pushState(window.history.state, '', window.location.href);
+    extraEntry.current = true;
+  }, [dirty]);
+  useEffect(() => {
+    const onPopState = () => {
+      // Our extra entry was just popped. Clean (or leaving on purpose) → nothing to ask.
+      if (bypass.current || !dirtyRef.current) {
+        extraEntry.current = false;
+        return;
+      }
+      window.history.pushState(window.history.state, '', window.location.href);
+      setError(null);
+      setPending(() => () => {
+        bypass.current = true;
+        extraEntry.current = false;
+        window.history.go(-2);
+        setTimeout(() => { bypass.current = false; }, 1000);
+      });
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   // In-app links (page header "Quotes" / "Reference data", etc.) — Next.js navigates without a page
-  // unload, so intercept the click and route it through the same dialog.
+  // unload, so intercept the click and route it through the same dialog. Buttons marked
+  // `data-unsaved-guard` (e.g. Sign out) are caught the same way and re-clicked after the choice.
   useEffect(() => {
     if (!dirty) return;
     const onClick = (e: MouseEvent) => {
+      if (bypass.current) return;
       if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      const btn = (e.target as HTMLElement | null)?.closest?.('[data-unsaved-guard]') as HTMLElement | null;
+      if (btn) {
+        e.preventDefault();
+        e.stopPropagation();
+        setError(null);
+        setPending(() => () => {
+          bypass.current = true;
+          btn.click();
+          bypass.current = false;
+        });
+        return;
+      }
       const a = (e.target as HTMLElement | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
       if (!a || a.target === '_blank' || a.hasAttribute('download')) return;
       const url = new URL(a.href, window.location.href);

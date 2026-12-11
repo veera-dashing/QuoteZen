@@ -82,6 +82,7 @@ import {
   updateLedScreen,
   updateLedScreenFull,
   updateLcdScreen,
+  repriceScreensForSite,
 } from './screens.js';
 import { buildQuotePdf } from './pdf.js';
 import { buildBom, buildDescriptions, buildPmHandoff, buildSolutionSummary, loadRatios } from './outputs.js';
@@ -115,6 +116,8 @@ const configureSchema = z.object({
   moduleType: z.enum(['any', 'smd', 'gob', 'cob']).optional(),
   allowCutCabinets: z.boolean().optional(),
   requiredRatio: z.coerce.number().positive().optional(),
+  // #30 — screens driven by ONE shared controller (qty when "shared controller" is on); sizes the pick.
+  controllerScreens: z.coerce.number().int().min(1).max(500).optional(),
 });
 
 // AA3b: LCD Good/Better/Best — optional target size + category filter (all optional → catalogue-wide).
@@ -174,7 +177,17 @@ export const quoteRoutes = async (
     const { id } = parse(idParam, request.params);
     await assertOwnership(id, actor(request));
     const input = parse(updateQuoteSchema, request.body);
-    return updateQuote(userId(request), id, input, actor(request).role);
+    const before = await getQuote(id);
+    const updated = await updateQuote(userId(request), id, input, actor(request).role);
+    // #2 — a new site postcode / location changes the regional labour uplift: re-price the screens.
+    const siteChanged =
+      (before.sitePostcode ?? null) !== (updated.sitePostcode ?? null) ||
+      (before.locationId?.toString() ?? null) !== (updated.locationId?.toString() ?? null);
+    if (siteChanged && (updated.ledScreens.length > 0 || updated.lcdScreens.length > 0)) {
+      await repriceScreensForSite(userId(request), id);
+      return getQuote(id);
+    }
+    return updated;
   });
 
   // Soft-delete / restore (P1-05.1): the row + audit are preserved; the quote is hidden from the
