@@ -1,4 +1,4 @@
-import { prisma } from '@quotezen/db';
+import { Prisma, prisma } from '@quotezen/db';
 import {
   coatingCost,
   composeScreenTotals,
@@ -36,9 +36,14 @@ import {
   type LcdDisplayType,
   type PricedLine,
   type TreeConstraints,
+  matchesModuleType,
+  matchesServiceType,
+  ratioWithin,
+  type ModuleType,
+  type ServiceType,
 } from '@quotezen/calc';
 import { applyMargin, d, mul, round } from '@quotezen/shared';
-import type { LcdScreenInput, LedIntakeInput, LedScreenInput, UpdateLedScreenInput } from '@quotezen/shared';
+import type { LcdScreenInput, LedCandidatePriceInput, LedIntakeInput, LedScreenInput, UpdateLedScreenInput } from '@quotezen/shared';
 import { AppError, notFound } from '../../errors.js';
 import { recordAudit } from '../../services/audit.js';
 import { loadPricingConfig, loadPricingContext } from '../../lib/pricing-config.js';
@@ -171,6 +176,15 @@ export interface ConfigureInput {
    * recorded rather than hidden.
    */
   ignoreClientRatios?: boolean;
+  // ── New-flow screen requirements (feedback 01/12) — all optional; absent → unchanged behaviour ──
+  /** #46 — Front, Rear or Either service. */
+  serviceType?: ServiceType;
+  /** #22 / #34 — Standard (SMD), GOB or COB, chosen by hand. */
+  moduleType?: ModuleType;
+  /** #26 / #50 — false drops builds that need cabinets cut to fit. */
+  allowCutCabinets?: boolean;
+  /** #16 — required aspect ratio (width ÷ height); builds must land within ±3% of it. */
+  requiredRatio?: number;
 }
 
 export const configureForQuote = async (
@@ -199,7 +213,21 @@ export const configureForQuote = async (
     loadOutdoorBrightnessNits(),
     loadLeadTimeBuffer(),
   ]);
-  const cfgProducts: ConfigProduct[] = products.map((p) => ({
+  // New-flow requirements that are properties of the PRODUCT: service type and module type.
+  const wantService = input.serviceType ?? 'either';
+  const wantModule = input.moduleType ?? 'any';
+  const eligible = products.filter(
+    (p) => matchesServiceType(p.serviceAccess, wantService) && matchesModuleType(p, wantModule),
+  );
+  const requirementReasons: string[] = [];
+  if (eligible.length < products.length) {
+    const what = [
+      wantService !== 'either' ? `${wantService} service` : null,
+      wantModule !== 'any' ? `${wantModule.toUpperCase()} modules` : null,
+    ].filter(Boolean).join(' and ');
+    requirementReasons.push(`${products.length - eligible.length} product(s) excluded — not ${what}.`);
+  }
+  const cfgProducts: ConfigProduct[] = eligible.map((p) => ({
     id: p.id.toString(),
     model: p.model,
     vendor: p.vendor,
@@ -277,10 +305,23 @@ export const configureForQuote = async (
       type: c.type,
     }));
 
+  // New-flow requirements that are properties of the BUILD: cut cabinets and the required ratio.
+  let built = ranked.options;
+  if (input.allowCutCabinets === false) {
+    const before = built.length;
+    built = built.filter((o) => !o.cutCabinetSuggested);
+    if (built.length < before) requirementReasons.push(`${before - built.length} option(s) excluded — they need cut cabinets.`);
+  }
+  if (input.requiredRatio && input.requiredRatio > 0) {
+    const before = built.length;
+    built = built.filter((o) => ratioWithin(o.widthMm, o.heightMm, input.requiredRatio!));
+    if (built.length < before) requirementReasons.push(`${before - built.length} option(s) excluded — outside ±3% of the required aspect ratio.`);
+  }
+
   // U2: annotate with tolerance band; drop options beyond the largest band (noting how many).
   const within: ConfigOptionWithBand[] = [];
   let excluded = 0;
-  for (const o of ranked.options) {
+  for (const o of built) {
     const band = bandFor(Number(o.sizeDeltaPct), toleranceBands);
     if (band === null) {
       excluded += 1;
@@ -307,7 +348,7 @@ export const configureForQuote = async (
       confidence: configConfidence(buffered),
     });
   }
-  const reasons = [...ranked.reasons];
+  const reasons = [...ranked.reasons, ...requirementReasons];
   if (excluded > 0) {
     const max = toleranceBands[toleranceBands.length - 1]!;
     reasons.push(`${excluded} option(s) excluded for exceeding the largest size-tolerance band (±${max}%).`);
@@ -638,6 +679,26 @@ export const lcdOptionsForQuote = async (
   else if (!has('value')) reasons.push('Nothing cheaper than the recommended display at this size.');
   else if (!has('premium')) reasons.push('Nothing dearer than the recommended display at this size.');
   return { options, reasons, distinctProducts: selection.distinctProducts, commercialHints };
+};
+
+/**
+ * Hourly labour uplift for a quote's site. A postcode-specific row in `regional_uplifts` (active, and
+ * matching the quote's `sitePostcode`) REPLACES the location's `hourly_uplift`; otherwise the location's
+ * value is used (0 with no location). With the table empty this is a strict no-op.
+ */
+export const resolveHourlyUplift = async (quote: {
+  sitePostcode?: string | null;
+  location?: { hourlyUplift: unknown } | null;
+}): Promise<{ rate: number; regionLabel: string | null }> => {
+  const postcode = quote.sitePostcode?.trim();
+  if (postcode) {
+    const row = await prisma.regionalUplift.findFirst({ where: { postcode, deprecated: false } });
+    if (row) {
+      const where = [row.locality, row.state].filter(Boolean).join(' ');
+      return { rate: Number(row.hourlyUplift), regionLabel: where ? `${where} ${postcode}` : postcode };
+    }
+  }
+  return { rate: quote.location ? Number(quote.location.hourlyUplift) : 0, regionLabel: null };
 };
 
 /**
@@ -1034,7 +1095,7 @@ const computeLedScreenPricing = async (
     const overheadCostAud = baseOverhead + (hasMediaplayer ? MEDIAPLAYER_CONFIG_COST_AUD : 0);
 
     const labourRate = config.freight.installLabour ?? 95;
-    const hourlyUplift = quote.location ? Number(quote.location.hourlyUplift) : 0;
+    const { rate: hourlyUplift, regionLabel } = await resolveHourlyUplift(quote);
     const install = ledInstall(
       {
         labourHours,
@@ -1085,7 +1146,12 @@ const computeLedScreenPricing = async (
       add(`Frame install (${hours.frame} h × $${labourRate})`, hours.frame * labourRate);
       add(`Hanging install uplift (${hours.hanging} h × $${labourRate})`, hours.hanging * labourRate);
     }
-    add(`Location hourly uplift (${labourHours} h × $${hourlyUplift})`, labourHours * hourlyUplift);
+    add(
+      regionLabel
+        ? `Regional hourly uplift — ${regionLabel} (${labourHours} h × $${hourlyUplift})`
+        : `Location hourly uplift (${labourHours} h × $${hourlyUplift})`,
+      labourHours * hourlyUplift,
+    );
     add(engineering ? `Engineering — ${engineering.name}` : 'Engineering (none)', engineering ? Number(engineering.price) : 0);
 
     // Safety net: the itemised lines must total the install cost to the cent. Any rounding residual
@@ -1108,6 +1174,67 @@ const computeLedScreenPricing = async (
   const unitSell = round(totals.totalSell);
 
   return { spec, lines: pricedLines, compRows, labourHours, freightKg, totals, unitSell, product };
+};
+
+/** One candidate's installed price (per screen and for the row's qty), or why it couldn't be priced. */
+export interface CandidatePrice {
+  productId: string;
+  rotated: boolean;
+  unitSell: string | null;
+  totalSell: string | null;
+  error: string | null;
+}
+
+/**
+ * New flow, "Choose the screen" (feedback #27): the full installed sell of each candidate build, using
+ * the SAME pricing as adding the screen (computeLedScreenPricing) with everything already chosen —
+ * freight, metalwork, installation, extras. Read-only: nothing is saved. Each candidate gets its own
+ * product, rotation and pixel-count controller (as picking it in the form would); a COB panel drops
+ * a chosen coating, as the form does. A candidate that fails to price reports its error and does not
+ * fail the rest. Priced a few at a time to keep the DB load bounded.
+ */
+export const priceLedCandidates = async (
+  quoteId: bigint,
+  body: LedCandidatePriceInput,
+): Promise<{ prices: CandidatePrice[] }> => {
+  const quote = await getQuote(quoteId);
+  const qty = body.screen.qty ?? 1;
+  const cob = await prisma.ledProduct.findMany({
+    where: { id: { in: body.candidates.map((c) => BigInt(c.productId)) }, isCob: true },
+    select: { id: true },
+  });
+  const cobIds = new Set(cob.map((p) => p.id.toString()));
+  const otherComponents = body.screen.components.filter((c) => c.componentType !== 'controller');
+
+  const priceOne = async (c: LedCandidatePriceInput['candidates'][number]): Promise<CandidatePrice> => {
+    const base = { productId: String(c.productId), rotated: c.rotated };
+    const input: LedScreenInput = {
+      ...body.screen,
+      ledProductId: c.productId,
+      rotateCabinets: c.rotated,
+      components: c.controllerId
+        ? [{ componentType: 'controller', controllerId: c.controllerId, qty: c.controllerCount ?? 1 }, ...otherComponents]
+        : otherComponents,
+      ...(cobIds.has(base.productId) ? { coatingId: undefined } : {}),
+    };
+    try {
+      const { unitSell } = await computeLedScreenPricing(quote, input);
+      return { ...base, unitSell: unitSell.toString(), totalSell: unitSell.times(qty).toString(), error: null };
+    } catch (e) {
+      return { ...base, unitSell: null, totalSell: null, error: e instanceof Error ? e.message : 'Could not price' };
+    }
+  };
+
+  const prices: CandidatePrice[] = new Array(body.candidates.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < body.candidates.length) {
+      const i = next++;
+      prices[i] = await priceOne(body.candidates[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(6, body.candidates.length) }, worker));
+  return { prices };
 };
 
 export const addLedScreen = async (userId: bigint, quoteId: bigint, input: LedScreenInput) => {
@@ -1138,6 +1265,11 @@ export const addLedScreen = async (userId: bigint, quoteId: bigint, input: LedSc
         wallSubstrate: input.wallSubstrate ?? null,
         controllerLocation: input.controllerLocation ?? null,
         spaceAroundScreenMm: input.spaceAroundScreenMm ?? null,
+        spaceTopMm: input.spaceTopMm ?? null,
+        spaceBottomMm: input.spaceBottomMm ?? null,
+        spaceLeftMm: input.spaceLeftMm ?? null,
+        spaceRightMm: input.spaceRightMm ?? null,
+        airsideLandside: input.airsideLandside ?? null,
         sharedDevicePlayers: input.sharedDevicePlayers ?? null,
         sharedDeviceScreens: input.sharedDeviceScreens ?? null,
         orientation: input.orientation ?? null,
@@ -1292,6 +1424,13 @@ export const duplicateLedScreen = async (userId: bigint, quoteId: bigint, screen
         wallSubstrate: source.wallSubstrate,
         controllerLocation: source.controllerLocation,
         spaceAroundScreenMm: source.spaceAroundScreenMm,
+        spaceTopMm: source.spaceTopMm,
+        spaceBottomMm: source.spaceBottomMm,
+        spaceLeftMm: source.spaceLeftMm,
+        spaceRightMm: source.spaceRightMm,
+        airsideLandside: source.airsideLandside,
+        // Feedback #44 — the copy keeps the element price adjustments.
+        elementAdjustments: source.elementAdjustments ?? Prisma.DbNull,
         sharedDevicePlayers: source.sharedDevicePlayers,
         sharedDeviceScreens: source.sharedDeviceScreens,
         freightKg: source.freightKg,
@@ -1316,6 +1455,11 @@ export const duplicateLedScreen = async (userId: bigint, quoteId: bigint, screen
         priceFrameTrim: source.priceFrameTrim,
         priceServices: source.priceServices,
         priceTotal: source.priceTotal,
+        // Feedback #67 — these were not copied, so a duplicated screen lost its questionnaire answers,
+        // its labour-hours override and its shared-controller flag.
+        intakeAnswers: source.intakeAnswers ?? undefined,
+        labourHoursOverride: source.labourHoursOverride,
+        sharedController: source.sharedController,
         components: {
           create: source.components.map((c) => ({
             componentType: c.componentType,
@@ -1350,6 +1494,41 @@ export const duplicateLedScreen = async (userId: bigint, quoteId: bigint, screen
     return created;
   });
   return copy;
+};
+
+/**
+ * Feedback #67 — clone an LCD screen: a deep copy of the screen row and its items (display, media
+ * player, brackets, services, manual lines — with their prices and per-line discounts), placed last,
+ * named "<name> (copy)". Every column is copied, so a field added to the table later is not lost.
+ * The caller recomputes the quote rollup.
+ */
+export const duplicateLcdScreen = async (userId: bigint, quoteId: bigint, screenId: bigint) => {
+  const source = await prisma.quoteLcdScreen.findFirst({ where: { id: screenId, quoteId }, include: { items: true } });
+  if (!source) throw notFound('LCD screen', screenId.toString());
+  const { id: _id, quoteId: _quoteId, items, sortOrder: _sortOrder, screenName, elementAdjustments, ...columns } = source;
+  return prisma.$transaction(async (tx) => {
+    const maxOrder = await tx.quoteLcdScreen.aggregate({ where: { quoteId }, _max: { sortOrder: true } });
+    const created = await tx.quoteLcdScreen.create({
+      data: {
+        ...columns,
+        elementAdjustments: elementAdjustments ?? Prisma.DbNull, // #44 — JSON null needs DbNull
+        quoteId,
+        sortOrder: (maxOrder._max.sortOrder ?? -1) + 1,
+        screenName: `${screenName ?? 'LCD screen'} (copy)`,
+        items: { create: items.map(({ id: _itemId, quoteLcdScreenId: _parent, ...item }) => item) },
+      },
+      include: { items: true },
+    });
+    await recordAudit(tx, {
+      quoteId,
+      userId,
+      action: 'create',
+      entityTable: 'quote_lcd_screens',
+      entityId: created.id,
+      changes: [{ field: 'duplicated_from', oldValue: null, newValue: screenId.toString() }],
+    });
+    return created;
+  });
 };
 
 /** Set LED screen order from a full list of ids (index → sortOrder). All ids must belong to the quote. */
@@ -1577,6 +1756,11 @@ export const updateLedScreenFull = async (
         wallSubstrate: input.wallSubstrate ?? null,
         controllerLocation: input.controllerLocation ?? null,
         spaceAroundScreenMm: input.spaceAroundScreenMm ?? null,
+        spaceTopMm: input.spaceTopMm ?? null,
+        spaceBottomMm: input.spaceBottomMm ?? null,
+        spaceLeftMm: input.spaceLeftMm ?? null,
+        spaceRightMm: input.spaceRightMm ?? null,
+        airsideLandside: input.airsideLandside ?? null,
         sharedDevicePlayers: input.sharedDevicePlayers ?? null,
         sharedDeviceScreens: input.sharedDeviceScreens ?? null,
         orientation: input.orientation ?? null,
@@ -1901,7 +2085,7 @@ export const updateLcdScreen = async (
   if (!screen) throw notFound('LCD screen', screenId.toString());
 
   const { resolved, priceScreenMediaplayer, priceBracketShroud, priceServices, priceTotal } =
-    await computeLcdScreenPricing(input, Number(quote.location?.hourlyUplift ?? 0));
+    await computeLcdScreenPricing(input, (await resolveHourlyUplift(quote)).rate);
 
   const updated = await prisma.$transaction(async (tx) => {
     const row = await tx.quoteLcdScreen.update({
@@ -1919,6 +2103,11 @@ export const updateLcdScreen = async (
         wallSubstrate: input.wallSubstrate ?? null,
         controllerLocation: input.controllerLocation ?? null,
         spaceAroundScreenMm: input.spaceAroundScreenMm ?? null,
+        spaceTopMm: input.spaceTopMm ?? null,
+        spaceBottomMm: input.spaceBottomMm ?? null,
+        spaceLeftMm: input.spaceLeftMm ?? null,
+        spaceRightMm: input.spaceRightMm ?? null,
+        airsideLandside: input.airsideLandside ?? null,
         sharedDevicePlayers: input.sharedDevicePlayers ?? null,
         sharedDeviceScreens: input.sharedDeviceScreens ?? null,
         // AA3a — site/requirement fields (descriptive; feed the selection rules, not pricing).
@@ -1989,7 +2178,7 @@ export const updateLcdScreen = async (
 export const addLcdScreen = async (userId: bigint, quoteId: bigint, input: LcdScreenInput) => {
   const quote = await getQuote(quoteId);
   const { resolved, priceScreenMediaplayer, priceBracketShroud, priceServices, priceTotal } =
-    await computeLcdScreenPricing(input, Number(quote.location?.hourlyUplift ?? 0));
+    await computeLcdScreenPricing(input, (await resolveHourlyUplift(quote)).rate);
 
   const screen = await prisma.$transaction(async (tx) => {
     const maxOrder = await tx.quoteLcdScreen.aggregate({ where: { quoteId }, _max: { sortOrder: true } });
@@ -2008,6 +2197,11 @@ export const addLcdScreen = async (userId: bigint, quoteId: bigint, input: LcdSc
         wallSubstrate: input.wallSubstrate ?? null,
         controllerLocation: input.controllerLocation ?? null,
         spaceAroundScreenMm: input.spaceAroundScreenMm ?? null,
+        spaceTopMm: input.spaceTopMm ?? null,
+        spaceBottomMm: input.spaceBottomMm ?? null,
+        spaceLeftMm: input.spaceLeftMm ?? null,
+        spaceRightMm: input.spaceRightMm ?? null,
+        airsideLandside: input.airsideLandside ?? null,
         sharedDevicePlayers: input.sharedDevicePlayers ?? null,
         sharedDeviceScreens: input.sharedDeviceScreens ?? null,
         // AA3a — site/requirement fields (descriptive; feed the selection rules, not pricing).

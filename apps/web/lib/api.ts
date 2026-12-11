@@ -43,6 +43,35 @@ export const clearToken = (): void => {
   window.localStorage.removeItem(USER_KEY);
 };
 
+/**
+ * Sliding session: the API sends a fresh token in X-Refresh-Token once the current one is past
+ * half its life. Keeping it means someone working all day is never logged out mid-quote.
+ */
+const adoptRefreshedToken = (res: Response): void => {
+  const fresh = res.headers.get('x-refresh-token');
+  if (fresh && typeof window !== 'undefined') setToken(fresh);
+};
+
+/** Only same-site paths are allowed as a post-login destination (blocks open redirects). */
+export const safeNextPath = (next: string | null | undefined): string | null =>
+  next && next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/\\') && !next.startsWith('/login')
+    ? next
+    : null;
+
+/** The login URL that brings the user back to the page they are on after signing in. */
+export const loginPath = (): string => {
+  if (typeof window === 'undefined') return '/login';
+  const here = safeNextPath(window.location.pathname + window.location.search);
+  return here ? `/login?next=${encodeURIComponent(here)}` : '/login';
+};
+
+/** Session ran out: clear it and send the user to sign in, then back to where they were. */
+const sessionExpired = (): never => {
+  clearToken();
+  if (!window.location.pathname.startsWith('/login')) window.location.href = loginPath();
+  throw new ApiError(401, 'unauthorized', 'Session expired');
+};
+
 export const getUser = (): SessionUser | null => {
   if (typeof window === 'undefined') return null;
   const raw = window.localStorage.getItem(USER_KEY);
@@ -92,11 +121,8 @@ export async function api<T = unknown>(
     },
   });
 
-  if (res.status === 401 && typeof window !== 'undefined') {
-    clearToken();
-    if (!window.location.pathname.startsWith('/login')) window.location.href = '/login';
-    throw new ApiError(401, 'unauthorized', 'Session expired');
-  }
+  if (res.status === 401 && typeof window !== 'undefined') sessionExpired();
+  adoptRefreshedToken(res);
 
   if (res.status === 204) return undefined as T;
 
@@ -121,11 +147,8 @@ export async function uploadFile<T = unknown>(path: string, file: File): Promise
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     body: form,
   });
-  if (res.status === 401 && typeof window !== 'undefined') {
-    clearToken();
-    if (!window.location.pathname.startsWith('/login')) window.location.href = '/login';
-    throw new ApiError(401, 'unauthorized', 'Session expired');
-  }
+  if (res.status === 401 && typeof window !== 'undefined') sessionExpired();
+  adoptRefreshedToken(res);
   const body = await res.json().catch(() => null);
   if (!res.ok) {
     const err = body?.error ?? {};
@@ -140,6 +163,8 @@ export const downloadFile = async (path: string, filename: string): Promise<void
   const res = await fetch(`${getApiUrl()}${path}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
+  if (res.status === 401) sessionExpired();
+  adoptRefreshedToken(res);
   if (!res.ok) throw new ApiError(res.status, 'error', 'Download failed');
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);

@@ -43,6 +43,8 @@ export const createQuoteSchema = z.object({
   discountNote: z.string().max(500).optional(),
   /** Quote-wide PI capture (U0). */
   siteAddress: z.string().max(500).optional(),
+  /** Site postcode — picks a postcode-specific hourly uplift (regional_uplifts) over the location's. */
+  sitePostcode: z.string().trim().max(10).optional(),
   projectNotes: z.string().max(2000).optional(),
   /** AA1 — site/context intake fields (one-per-quote site details from the intake questionnaire). */
   endCustomer: z.string().max(200).optional(),
@@ -83,6 +85,7 @@ export const updateQuoteSchema = createQuoteSchema.partial().extend({
   /** Discount justification note (nullish on update so it can be cleared). */
   discountNote: z.string().max(500).nullish(),
   siteAddress: z.string().max(500).nullish(),
+  sitePostcode: z.string().trim().max(10).nullish(),
   projectNotes: z.string().max(2000).nullish(),
   /** AA1 — site/context intake fields (nullish on update so they can be cleared). */
   endCustomer: z.string().max(200).nullish(),
@@ -210,6 +213,13 @@ export const ledScreenSchema = z.object({
   controllerLocation: z.string().max(200).optional(),
   /** Space around this screen (mm) — determines whether an articulated bracket is needed. */
   spaceAroundScreenMm: z.coerce.number().int().nonnegative().optional(),
+  /** Feedback #37 — space per side (mm) when the sides differ. */
+  spaceTopMm: z.coerce.number().int().nonnegative().optional(),
+  spaceBottomMm: z.coerce.number().int().nonnegative().optional(),
+  spaceLeftMm: z.coerce.number().int().nonnegative().optional(),
+  spaceRightMm: z.coerce.number().int().nonnegative().optional(),
+  /** Feedback #6 — airside / landside for this screen. */
+  airsideLandside: z.string().max(20).optional(),
   /** AA5 — shared-device ratio for this screen: N players per M screens. */
   sharedDevicePlayers: z.coerce.number().int().nonnegative().optional(),
   sharedDeviceScreens: z.coerce.number().int().nonnegative().optional(),
@@ -244,6 +254,27 @@ export const ledScreenSchema = z.object({
   components: z.array(ledComponentSchema).default([]),
 });
 export type LedScreenInput = z.infer<typeof ledScreenSchema>;
+
+/**
+ * New flow, "Choose the screen" (feedback #27): price candidate builds with everything already chosen
+ * for the screen (freight, metalwork, installation, extras) — nothing is saved. Each candidate swaps
+ * in its own product, rotation and pixel-count controller.
+ */
+export const ledCandidatePriceSchema = z.object({
+  screen: ledScreenSchema,
+  candidates: z
+    .array(
+      z.object({
+        productId: idSchema,
+        rotated: z.boolean().default(false),
+        controllerId: idSchema.nullish(),
+        controllerCount: z.coerce.number().int().positive().optional(),
+      }),
+    )
+    .min(1)
+    .max(60),
+});
+export type LedCandidatePriceInput = z.infer<typeof ledCandidatePriceSchema>;
 
 /**
  * Patch an EXISTING LED screen's secondary options / services (U0). The product + geometry
@@ -300,6 +331,13 @@ export const lcdScreenSchema = z.object({
   controllerLocation: z.string().max(200).optional(),
   /** Space around this screen (mm) — determines whether an articulated bracket is needed. */
   spaceAroundScreenMm: z.coerce.number().int().nonnegative().optional(),
+  /** Feedback #37 — space per side (mm) when the sides differ. */
+  spaceTopMm: z.coerce.number().int().nonnegative().optional(),
+  spaceBottomMm: z.coerce.number().int().nonnegative().optional(),
+  spaceLeftMm: z.coerce.number().int().nonnegative().optional(),
+  spaceRightMm: z.coerce.number().int().nonnegative().optional(),
+  /** Feedback #6 — airside / landside for this screen. */
+  airsideLandside: z.string().max(20).optional(),
   /** AA5 — shared-device ratio for this screen: N players per M screens. */
   sharedDevicePlayers: z.coerce.number().int().nonnegative().optional(),
   sharedDeviceScreens: z.coerce.number().int().nonnegative().optional(),
@@ -359,6 +397,17 @@ export const lineDiscountSchema = z.object({
   discountPct: z.coerce.number().min(0).max(1).nullable(),
 });
 export type LineDiscountInput = z.infer<typeof lineDiscountSchema>;
+
+/**
+ * Feedback #44 — fixed $ adjustments to one element of a screen's price (e.g. metalwork −500).
+ * Keys match the Review summary columns; a null or 0 value clears that element's adjustment.
+ */
+export const ELEMENT_KEYS = ['screen', 'freight', 'frame', 'labour', 'mediaplayer', 'other'] as const;
+export type ElementKey = (typeof ELEMENT_KEYS)[number];
+export const elementAdjustmentsSchema = z.object({
+  adjustments: z.record(z.enum(ELEMENT_KEYS), z.number().finite().min(-10_000_000).max(10_000_000).nullable()),
+});
+export type ElementAdjustmentsInput = z.infer<typeof elementAdjustmentsSchema>;
 
 // ─── Simple quote line collections (skippable wizard steps) ───────────────────
 const refQty = (key: string) =>

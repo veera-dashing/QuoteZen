@@ -1,11 +1,12 @@
 import PDFDocument from 'pdfkit';
 import type { ScreenRatioRow } from '@quotezen/calc';
 import type { QuoteWithChildren } from './repository.js';
-import { DEFAULT_ASSUMPTIONS, DEFAULT_EXCLUSIONS, DEFAULT_TERMS, buildDescriptions, lcdOrderList, sortedRisks } from './outputs.js';
+import { DEFAULT_ASSUMPTIONS, DEFAULT_EXCLUSIONS, DEFAULT_TERMS, buildDescriptions, ledMetalworkSummary, sortedRisks } from './outputs.js';
 import { computeLicenceAnnual, type LicenceComponentLike } from './service.js';
 
+// Feedback #70 — whole dollars only (no cents), as in the quote screens.
 const money = (v: { toString(): string } | null | undefined, code: string): string =>
-  `${code} ${Number(v ?? 0).toLocaleString('en-AU', { minimumFractionDigits: 2 })}`;
+  `${code} ${Math.round(Number(v ?? 0)).toLocaleString('en-AU')}`;
 
 /**
  * Render a client-facing quote PDF (offline, via pdfkit — no headless browser). Returns the full
@@ -71,6 +72,9 @@ export const buildQuotePdf = (
         const ledSell = screenSells?.get(`led:${s.id.toString()}`) ?? s.priceTotal;
         line(descriptions.get(s.id.toString()) ?? s.screenName ?? 'LED screen', money(ledSell, code));
         servicesNote(`led:${s.id.toString()}`);
+        // Feedback #59 — the screen's metalwork (frame / back cover / trim) was missing from the PDF.
+        const metalwork = ledMetalworkSummary(s);
+        if (metalwork) doc.fontSize(8).fillColor('#888').text(`Metalwork: ${metalwork}`, L, doc.y, { width: CONTENT_W });
       }
     }
     // LCD screens — deterministic descriptions (tab B2) + order list (tab B56).
@@ -80,8 +84,8 @@ export const buildQuotePdf = (
         const lcdSell = screenSells?.get(`lcd:${s.id.toString()}`) ?? s.priceTotal;
         line(descriptions.get(s.id.toString()) ?? s.screenName ?? 'LCD', money(lcdSell, code));
         servicesNote(`lcd:${s.id.toString()}`);
-        const order = lcdOrderList(s);
-        if (order) doc.fontSize(8).fillColor('#888').text(`Order list: ${order}`, L, doc.y, { width: CONTENT_W });
+        // Feedback #60 — the client PDF no longer prints the order list (it is all model numbers);
+        // it stays in the BOM and the PM handoff.
       }
     }
     // Licences

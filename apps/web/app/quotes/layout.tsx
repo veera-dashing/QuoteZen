@@ -4,10 +4,11 @@ import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { clearToken, getRole, getToken, type Role } from '@/lib/api';
+import { clearToken, getRole, getToken, loginPath, type Role } from '@/lib/api';
 import ThemeToggle from '@/components/ThemeToggle';
 import Logo from '@/components/Logo';
 import ChangePasswordButton from '@/components/ChangePasswordDialog';
+import GoToTop from '@/components/GoToTop';
 
 export default function QuotesLayout({ children }: { children: ReactNode }) {
   const router = useRouter();
@@ -15,7 +16,7 @@ export default function QuotesLayout({ children }: { children: ReactNode }) {
   const [role, setRole] = useState<Role | null>(null);
 
   useEffect(() => {
-    if (!getToken()) router.replace('/login');
+    if (!getToken()) router.replace(loginPath());
     else {
       setRole(getRole());
       setReady(true);
@@ -53,6 +54,7 @@ export default function QuotesLayout({ children }: { children: ReactNode }) {
       <main className="main" style={{ maxWidth: 1440, margin: '0 auto' }}>
         {children}
       </main>
+      <GoToTop />
     </div>
   );
 }

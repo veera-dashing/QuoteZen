@@ -1,7 +1,8 @@
 import { prisma } from '@quotezen/db';
-import type { Prisma } from '@quotezen/db';
+import { Prisma } from '@quotezen/db';
 import { aggregateQuote, annualLicence, type LicenceRates, type QuoteLineContribution } from '@quotezen/calc';
-import { d, marginOf, round, sum } from '@quotezen/shared';
+import { ELEMENT_KEYS, d, marginOf, round, sum } from '@quotezen/shared';
+import type { ElementKey } from '@quotezen/shared';
 import type { CreateQuoteInput, UpdateQuoteInput } from '@quotezen/shared';
 import type { DiscountMode, DiscountScope, QuoteStatus } from '@quotezen/shared';
 
@@ -11,7 +12,7 @@ import { AppError, conflict, notFound } from '../../errors.js';
 import type { UserRole } from '@quotezen/shared';
 import { diffFields, recordAudit } from '../../services/audit.js';
 import { CAPTURE_STATUSES, captureKbEntry } from './kb.js';
-import { buildBreakdown, lcdItemGroup, ledLineGroup, type BreakdownScreenInput } from './breakdown.js';
+import { buildBreakdown, lcdItemGroup, ledLineGroup, type BreakdownGroup, type BreakdownScreenInput } from './breakdown.js';
 import { assertIssueReviews } from './reviews.js';
 import { collectAllErrors, validateQuote } from './validate.js';
 import {
@@ -47,6 +48,7 @@ const QUOTE_HEADER_FIELDS = [
   'discountMode',
   'discountNote',
   'siteAddress',
+  'sitePostcode',
   'projectNotes',
   'endCustomer',
   'airsideLandside',
@@ -72,6 +74,29 @@ const dec = (v: { toString(): string } | null | undefined): string => (v ? v.toS
 type LedScreen = QuoteWithChildren['ledScreens'][number];
 type LcdScreen = QuoteWithChildren['lcdScreens'][number];
 
+/**
+ * Feedback #44 — a screen's fixed $ element adjustments ({ frame: -500 }). LED values are PER UNIT,
+ * LCD values are for the whole screen. Stored as JSON; anything malformed is ignored.
+ */
+export const elementAdjustments = (s: { elementAdjustments?: unknown }): Partial<Record<BreakdownGroup, number>> => {
+  const raw = s.elementAdjustments;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Partial<Record<BreakdownGroup, number>> = {};
+  for (const k of ELEMENT_KEYS) {
+    const v = (raw as Record<string, unknown>)[k];
+    if (typeof v === 'number' && Number.isFinite(v) && v !== 0) out[k] = v;
+  }
+  return out;
+};
+const adjustmentSum = (adj: Partial<Record<BreakdownGroup, number>>, keys?: readonly BreakdownGroup[]): Decimal =>
+  sum(
+    Object.entries(adj)
+      .filter(([k]) => !keys || keys.includes(k as BreakdownGroup))
+      .map(([, v]) => String(v)),
+  );
+/** Elements that count as services in the equipment/services split. */
+const SERVICE_ELEMENTS: readonly BreakdownGroup[] = ['freight', 'labour'];
+
 /** A per-line discount fraction (0..1) or 0 when unset. */
 const lineDisc = (v: { toString(): string } | null | undefined): number => (v ? Number(v.toString()) : 0);
 
@@ -82,13 +107,16 @@ const lineDisc = (v: { toString(): string } | null | undefined): number => (v ? 
  * is the effective sell and per-line discounts on that screen are IGNORED (documented).
  */
 const ledScreenDiscountedSell = (overrides: Map<string, OverrideRow>, s: LedScreen): Decimal => {
+  // Feedback #44 — fixed element adjustments apply on top of either price (pinned or computed), so a
+  // later re-price or margin pin never undoes them.
+  const adj = adjustmentSum(elementAdjustments(s));
   const ov = overrides.get(`led_screen_price:${s.id.toString()}`);
-  if (ov) return d(ov.overrideValue.toString());
+  if (ov) return round(d(ov.overrideValue.toString()).plus(adj));
   let total = d(0);
   for (const l of s.costBreakdown) {
     if (l.sell) total = total.plus(d(l.sell.toString()).times(d(1).minus(lineDisc(l.discountPct))));
   }
-  return round(total);
+  return round(total.plus(adj));
 };
 
 /**
@@ -114,7 +142,7 @@ const lcdScreenDiscountedSell = (s: LcdScreen): Decimal => {
     discCost = discCost.plus(ext.times(d(1).minus(lineDisc(i.discountPct))));
   }
   const frac = fullCost.greaterThan(0) ? discCost.div(fullCost) : d(1);
-  return round(priceTotal.times(frac));
+  return round(priceTotal.times(frac).plus(adjustmentSum(elementAdjustments(s)))); // + #44 adjustments
 };
 
 /**
@@ -131,14 +159,23 @@ const ledServicesFraction = (s: LedScreen): Decimal => {
     total = total.plus(eff);
     if (l.category === 'services') services = services.plus(eff);
   }
-  return total.greaterThan(0) ? services.div(total) : d(0);
+  // Feedback #44 — freight / installation adjustments are services; the rest equipment.
+  const adj = elementAdjustments(s);
+  services = services.plus(adjustmentSum(adj, SERVICE_ELEMENTS));
+  total = total.plus(adjustmentSum(adj));
+  if (!total.greaterThan(0)) return d(0);
+  const frac = services.div(total);
+  return frac.lessThan(0) ? d(0) : frac.greaterThan(1) ? d(1) : frac;
 };
 
 /** The same share for a LCD screen, from its stored section subtotals (the `(LCD 1)` analysis block). */
 const lcdServicesFraction = (s: LcdScreen): Decimal => {
-  const total = d(dec(s.priceTotal));
-  const services = d(dec(s.priceServices));
-  return total.greaterThan(0) ? services.div(total) : d(0);
+  const adj = elementAdjustments(s); // Feedback #44
+  const total = d(dec(s.priceTotal)).plus(adjustmentSum(adj));
+  const services = d(dec(s.priceServices)).plus(adjustmentSum(adj, SERVICE_ELEMENTS));
+  if (!total.greaterThan(0)) return d(0);
+  const frac = services.div(total);
+  return frac.lessThan(0) ? d(0) : frac.greaterThan(1) ? d(1) : frac;
 };
 
 /**
@@ -209,6 +246,7 @@ export const createQuote = async (userId: bigint, input: CreateQuoteInput, actor
         discountScope: input.discountScope ?? 'one_off',
         discountNote: input.discountNote ?? null,
         siteAddress: input.siteAddress ?? null,
+        sitePostcode: input.sitePostcode || null,
         projectNotes: input.projectNotes ?? null,
         endCustomer: input.endCustomer ?? null,
         airsideLandside: input.airsideLandside ?? null,
@@ -422,6 +460,7 @@ export const updateQuote = async (
   if (input.discountMode !== undefined) data.discountMode = input.discountMode;
   if (input.discountNote !== undefined) data.discountNote = input.discountNote;
   if (input.siteAddress !== undefined) data.siteAddress = input.siteAddress;
+  if (input.sitePostcode !== undefined) data.sitePostcode = input.sitePostcode || null;
   if (input.projectNotes !== undefined) data.projectNotes = input.projectNotes;
   if (input.endCustomer !== undefined) data.endCustomer = input.endCustomer;
   if (input.airsideLandside !== undefined) data.airsideLandside = input.airsideLandside;
@@ -515,14 +554,8 @@ export const computeMargin = (
   const ledScreenCost = (s: QuoteWithChildren['ledScreens'][number]): string =>
     round(sum(s.costBreakdown.filter((l) => l.cost).map((l) => l.cost!.toString())).times(s.qty)).toString();
   for (const s of quote.ledScreens) {
-    const ov = ovMap.get(`led_screen_price:${s.id.toString()}`);
-    if (ov) {
-      // Pinned sell: override value scaled by screen qty (per-line discounts on this screen ignored).
-      sells.push(round(Number(ov.overrideValue.toString()) * s.qty).toString());
-      costs.push(ledScreenCost(s));
-      continue;
-    }
-    // Per-line-discounted per-unit sell × screen qty (V2). Cost stays the undiscounted cost-sum.
+    // Per-line-discounted per-unit sell × screen qty (V2); a pinned override wins (per-line discounts
+    // ignored) and #44 element adjustments apply on top. Cost stays the undiscounted cost-sum.
     sells.push(round(ledScreenDiscountedSell(ovMap, s).times(s.qty)).toString());
     costs.push(ledScreenCost(s));
   }
@@ -793,10 +826,18 @@ export interface PriceSection {
   total: string;
   /** True when an active manual override is pinning this section's price (P1-17.2). */
   overridden?: boolean;
-  /** The screen/target id (LED only) so the UI can set/clear the override. */
+  /** The screen/target id so the UI can set/clear the override (LED) or element adjustments (#44). */
   targetId?: string;
+  /** Feedback #44 — fixed $ element adjustments on this screen (LED: per unit; LCD: whole screen). */
+  adjustments?: Partial<Record<BreakdownGroup, number>>;
   /** The computed price before any override — shown alongside the pinned value. */
   computedTotal?: string;
+  /**
+   * Feedback #45 — this screen's own margin (fraction 0..1) on its effective sell, before the
+   * quote-level discount — the per-screen slice of {@link computeMargin}. Admin only (cost-derived),
+   * null otherwise.
+   */
+  margin?: string | null;
 }
 
 /** A flagged active override surfaced to the client (P1-17.2/.3). */
@@ -920,17 +961,26 @@ export const priceQuote = async (actor: Actor, id: bigint) => {
   const discountAmount = computeQuoteTotals(quote, ovMap, defaultDiscount, licenceRows).discount.amount;
 
   const sections: PriceSection[] = [];
+  // Feedback #45 — per-screen margin, same basis as computeMargin (cost undiscounted, sell after
+  // per-line discounts / override). Admin only.
+  const screenMargin = (cost: Parameters<typeof marginOf>[0], sell: Parameters<typeof marginOf>[1]): string | null =>
+    showCost ? round(marginOf(cost, sell), 4).toString() : null;
   for (const s of quote.ledScreens) {
     const eff = effectiveLedScreenSell(ovMap, s.id, dec(s.priceTotal));
+    const ledSell = ledScreenDiscountedSell(ovMap, s).toString(); // pin or lines, + #44 adjustments
+    // Per unit on both sides (cost lines and sell are per screen), so qty does not change the ratio.
+    const ledCost = sum(s.costBreakdown.filter((l) => l.cost).map((l) => l.cost!.toString()));
     // V2 — the section total is the EFFECTIVE per-unit sell that rolls into the totals: an active
     // override pins it (per-line discounts ignored), else it's the per-line-discounted sell.
     sections.push({
       type: 'led',
       name: s.screenName ?? 'LED screen',
       screenId: s.id.toString(),
-      total: eff.overridden ? eff.value : ledScreenDiscountedSell(ovMap, s).toString(),
+      total: ledSell,
+      margin: screenMargin(ledCost, ledSell),
       overridden: eff.overridden,
       targetId: s.id.toString(),
+      adjustments: elementAdjustments(s),
       computedTotal: dec(s.priceTotal),
       lines: s.costBreakdown.map((l) => {
         const disc = lineDisc(l.discountPct);
@@ -954,7 +1004,13 @@ export const priceQuote = async (actor: Actor, id: bigint) => {
       screenId: s.id.toString(),
       // V2 — effective sell after per-line discounts (what rolls into totals).
       total: lcdScreenDiscountedSell(s).toString(),
+      margin: screenMargin(
+        sum(s.items.filter((i) => i.unitCost).map((i) => round(Number(i.unitCost) * Number(i.qty)).toString())),
+        lcdScreenDiscountedSell(s),
+      ),
       computedTotal: dec(s.priceTotal),
+      targetId: s.id.toString(),
+      adjustments: elementAdjustments(s),
       lines: s.items.map((i) => {
         const disc = lineDisc(i.discountPct);
         const extendedSell = d(dec(i.unitSell)).times(Number(i.qty));
@@ -993,6 +1049,7 @@ export const priceQuote = async (actor: Actor, id: bigint) => {
       type: 'led',
       qty: s.qty,
       effectiveSell: ledScreenDiscountedSell(ovMap, s).times(s.qty).toNumber(),
+      adjustments: Object.fromEntries(Object.entries(elementAdjustments(s)).map(([k, v]) => [k, v * s.qty])),
       lines: s.costBreakdown.map((l) => ({
         group: ledLineGroup(l.category, l.lineLabel),
         weight: Number(l.sell ?? 0) * (1 - lineDisc(l.discountPct)),
@@ -1005,6 +1062,7 @@ export const priceQuote = async (actor: Actor, id: bigint) => {
       type: 'lcd',
       qty: 1,
       effectiveSell: lcdScreenDiscountedSell(s).toNumber(),
+      adjustments: elementAdjustments(s),
       lines: s.items.map((i) => {
         const cost = Number(dec(i.unitCost) ?? 0) * Number(i.qty);
         return { group: lcdItemGroup(i.itemType), weight: cost * (1 - lineDisc(i.discountPct)), cost };
@@ -1425,6 +1483,49 @@ export const setLedLineDiscount = async (
       entityTable: 'quote_led_cost_breakdown',
       entityId: lineId,
       changes: [{ field: 'discount_pct', oldValue: oldPct, newValue: discountPct }],
+    });
+  });
+
+  await recomputeQuote(actor.id, quoteId);
+  return getQuote(quoteId);
+};
+
+/**
+ * Feedback #44 — set or clear fixed $ adjustments on elements of one screen (e.g. metalwork −500).
+ * Merges into the screen's existing adjustments; a null / 0 value clears that element. The values are
+ * added after pricing, so they survive re-pricing, re-editing and a pinned screen price. Audits +
+ * recomputes. Returns the recomputed quote.
+ */
+export const setElementAdjustments = async (
+  actor: Actor,
+  quoteId: bigint,
+  kind: 'led' | 'lcd',
+  screenId: bigint,
+  changes: Partial<Record<ElementKey, number | null>>,
+): Promise<QuoteWithChildren> => {
+  const screen =
+    kind === 'led'
+      ? await prisma.quoteLedScreen.findFirst({ where: { id: screenId, quoteId }, select: { elementAdjustments: true } })
+      : await prisma.quoteLcdScreen.findFirst({ where: { id: screenId, quoteId }, select: { elementAdjustments: true } });
+  if (!screen) throw notFound(kind === 'led' ? 'LED screen' : 'LCD screen', screenId.toString());
+
+  const before = elementAdjustments(screen);
+  const next: Partial<Record<BreakdownGroup, number>> = { ...before };
+  for (const [k, v] of Object.entries(changes) as [ElementKey, number | null | undefined][]) {
+    if (v == null || v === 0) delete next[k];
+    else next[k] = Math.round(v * 100) / 100;
+  }
+  const value = Object.keys(next).length > 0 ? (next as Prisma.InputJsonValue) : Prisma.DbNull;
+  await prisma.$transaction(async (tx) => {
+    if (kind === 'led') await tx.quoteLedScreen.update({ where: { id: screenId }, data: { elementAdjustments: value } });
+    else await tx.quoteLcdScreen.update({ where: { id: screenId }, data: { elementAdjustments: value } });
+    await recordAudit(tx, {
+      quoteId,
+      userId: actor.id,
+      action: 'update',
+      entityTable: kind === 'led' ? 'quote_led_screens' : 'quote_lcd_screens',
+      entityId: screenId,
+      changes: [{ field: 'element_adjustments', oldValue: JSON.stringify(before), newValue: JSON.stringify(next) }],
     });
   });
 

@@ -24,7 +24,8 @@ export const buildApp = async (config: AppConfig): Promise<FastifyInstance> => {
     ajv: { customOptions: { coerceTypes: false } },
   });
 
-  await app.register(cors, { origin: true });
+  // Expose the renewed-session header so the browser can read it cross-origin (local dev :3000 → :4000).
+  await app.register(cors, { origin: true, exposedHeaders: ['x-refresh-token'] });
 
   // Per-job document uploads (P1-19e). 25 MB cap per file; the route validates mime + size itself.
   await app.register(multipart, { limits: { fileSize: 25 * 1024 * 1024, files: 1 } });

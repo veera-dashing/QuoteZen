@@ -2,13 +2,15 @@
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactElement } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
+import { createPortal } from 'react-dom';
 import { api, ApiError, downloadFile, getRole, uploadFile } from '@/lib/api';
 import SearchSelect from '@/components/SearchSelect';
 import RecordForm from '@/components/RecordForm';
 import type { Row, TableDef } from '@/lib/types';
 import type { LedIntakeInput } from '@quotezen/shared';
+import { UnsavedGuardProvider, useFormDirty, useUnsavedGuard } from '@/components/UnsavedGuard';
 
-interface Opt { id: string; name?: string; model?: string; sell?: string | null; totalCost?: string | null; usd?: string | null; category?: string; code?: string; brand?: string | null; years?: number; rate?: string | number | null; isCob?: boolean; gobIncluded?: boolean | null }
+interface Opt { id: string; name?: string; model?: string; sell?: string | null; totalCost?: string | null; usd?: string | null; category?: string; code?: string; brand?: string | null; years?: number; rate?: string | number | null; isCob?: boolean; gobIncluded?: boolean | null; backcoverCost?: string | null; sizeInch?: string | number | null }
 
 /**
  * A NEW screen pre-selects the 3-year warranty. This mirrors the `standard_warranty_years` setting
@@ -35,7 +37,7 @@ const defaultLcdMediaplayer = (rows: readonly Opt[]): Opt | undefined =>
   rows.find(
     (o) =>
       (o.category ?? '').toLowerCase().includes('mediaplayer') &&
-      /^seencmp windows mediaplayer/i.test((o.model ?? '').trim()) &&
+      /^seencmp windows mediaplayer\b/i.test((o.model ?? '').trim()) &&
       /f106d/i.test(o.model ?? ''),
   );
 const clientSuppliesMediaplayer = (q: { mediaPlayerSupply?: string | null }): boolean =>
@@ -73,9 +75,11 @@ interface LedScreen {
   wallSubstrate?: string | null; // AA1 — what this screen mounts to
   controllerLocation?: string | null;  // AA1 — where this screen's controller lives
   spaceAroundScreenMm?: number | null; // space around this screen (mm)
+  spaceTopMm?: number | null; spaceBottomMm?: number | null; spaceLeftMm?: number | null; spaceRightMm?: number | null; // #37
+  airsideLandside?: string | null; // #6 — per screen
   sharedDevicePlayers?: number | null; sharedDeviceScreens?: number | null; // AA5 — ratio for this screen
   // The attached LED product (model) + its manufacturer, for the "Manufacturer - Model" row label.
-  ledProduct?: { model: string; isCob?: boolean | null; gobIncluded?: boolean | null; manufacturer?: { name: string } | null } | null;
+  ledProduct?: { model: string; isCob?: boolean | null; gobIncluded?: boolean | null; pixelPitchH?: string | number | null; brightnessNits?: number | null; manufacturer?: { name: string } | null } | null;
   components?: LedComponent[];
   intakeAnswers?: LedIntakeInput | null;
   // Secondary options/services (Form 2) — raw FK scalars + housing/notes, used to pre-fill the editor.
@@ -94,7 +98,7 @@ interface LcdItem {
 interface LcdScreen {
   id: string; screenName: string | null; priceTotal: string | null;
   // The attached display (model) for the row label.
-  display?: { model: string } | null;
+  display?: { model: string; sizeInch?: string | number | null } | null;
   // Full-edit pre-fill (V4).
   orientation?: string | null; displayId?: string | null;
   installMethodId?: string | null; serviceHoursId?: string | null; warrantyId?: string | null;
@@ -103,6 +107,8 @@ interface LcdScreen {
   wallSubstrate?: string | null; // AA1 — what this screen mounts to
   controllerLocation?: string | null;  // AA1 — where this screen's controller lives
   spaceAroundScreenMm?: number | null; // space around this screen (mm)
+  spaceTopMm?: number | null; spaceBottomMm?: number | null; spaceLeftMm?: number | null; spaceRightMm?: number | null; // #37
+  airsideLandside?: string | null; // #6 — per screen
   sharedDevicePlayers?: number | null; sharedDeviceScreens?: number | null; // AA5 — ratio for this screen
   // AA3a — site/requirement fields (selection rules).
   requiresAndroid?: boolean | null; maxDepthMm?: number | null; needsPc?: boolean | null; needsHardDrive?: boolean | null;
@@ -119,7 +125,7 @@ interface Quote {
   // Uploaded quote documents (present when included) — the summary shows the count only.
   documents?: QuoteDoc[];
   // Quote-level PI / commercial fields (U1).
-  requestedShippingDate?: string | null; siteAddress?: string | null; projectNotes?: string | null;
+  requestedShippingDate?: string | null; siteAddress?: string | null; sitePostcode?: string | null; projectNotes?: string | null;
   // AA1 — site/context intake fields (one-per-quote site details).
   endCustomer?: string | null; airsideLandside?: string | null;
   powerDataAvailable?: string | null;
@@ -149,14 +155,52 @@ interface Risk { category: 'technical' | 'commercial' | 'delivery'; description:
 interface Audit { id: string; action: string; fieldName: string | null; oldValue: string | null; newValue: string | null; changedAt: string; user?: { name: string } }
 interface QuoteDoc { id: string; originalName: string; mimeType: string; sizeBytes: number; version: number; uploadedBy: { id: string; name: string } | null; createdAt: string }
 
-const STEPS = ['Details', 'Select Screens', 'Licences', 'Review'] as const;
+// New flow (SOP V9): Customer → Job → Screens (choose the screen last) → Licence & Support → Review.
+// Customer and Job are the old Details step split in two; both edit the same quote header.
+const STEPS = ['Customer', 'Job', 'Screens', 'Licence & Support', 'Review'] as const;
+const SCREENS_STEP = 2;
 
+// Feedback #41 / #58 — the whole wizard shares one unsaved-changes guard (see components/UnsavedGuard).
 export default function QuoteWizard() {
+  return (
+    <UnsavedGuardProvider>
+      <QuoteWizardInner />
+    </UnsavedGuardProvider>
+  );
+}
+
+/**
+ * Feedback #24 — which section of the page the user is in: the last `[data-section]` heading that has
+ * scrolled up under the sticky wizard bar. Shown in the bar ("› Components").
+ */
+function useCurrentSection(offsetPx: number, deps: unknown[]): string | null {
+  const [section, setSection] = useState<string | null>(null);
+  useEffect(() => {
+    const pick = () => {
+      let current: string | null = null;
+      document.querySelectorAll<HTMLElement>('[data-section]').forEach((el) => {
+        if (el.offsetParent !== null && el.getBoundingClientRect().top <= offsetPx) current = el.dataset.section ?? null;
+      });
+      setSection(current);
+    };
+    pick();
+    window.addEventListener('scroll', pick, { passive: true });
+    window.addEventListener('resize', pick);
+    return () => {
+      window.removeEventListener('scroll', pick);
+      window.removeEventListener('resize', pick);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [offsetPx, ...deps]);
+  return section;
+}
+
+function QuoteWizardInner() {
   const { id } = useParams<{ id: string }>();
   const searchParams = useSearchParams();
   const router = useRouter();
-  // Unified create + edit: `/quotes/new` renders this same wizard with the Details step in CREATE mode
-  // (no separate create page). On first save the Details step navigates to /quotes/:id?step=1.
+  // Unified create + edit: `/quotes/new` renders this same wizard with the Customer step in CREATE mode
+  // (no separate create page). On first save it navigates to /quotes/:id?step=1 (the Job step).
   const isNew = id === 'new';
   const [quote, setQuote] = useState<Quote | null>(null);
   const [step, setStep] = useState(() => (isNew ? 0 : Number(searchParams.get('step')) || 0));
@@ -182,6 +226,47 @@ export default function QuoteWizard() {
     refetch().catch((e) => setError(e.message));
   }, [refetch]);
 
+  // Feedback #14 — every step change (Next, Back, Skip, a step tab) starts at the top of the new
+  // step; before, the page kept the old scroll position and opened mid-way down the next step.
+  useEffect(() => {
+    if (typeof window !== 'undefined') window.scrollTo({ top: 0 });
+  }, [step]);
+
+  // Feedback #41 — every step change goes through the unsaved-changes guard.
+  const unsaved = useUnsavedGuard();
+  const goStep = (n: number) => unsaved.guard(() => setStep(n));
+  const leaveQuote = () => unsaved.guard(() => router.push('/quotes'));
+
+  // Feedback #29 / #24 — the step bar sticks under the page header; measure the header so it sits
+  // right below it (its height changes with the window width).
+  const [headerH, setHeaderH] = useState(0);
+  useEffect(() => {
+    const measure = () => setHeaderH(document.querySelector('.qheader')?.getBoundingClientRect().height ?? 0);
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const [barH, setBarH] = useState(0);
+  useEffect(() => {
+    const el = barRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setBarH(el.getBoundingClientRect().height));
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+  const section = useCurrentSection(headerH + barH + 12, [step, quote?.updatedAt]);
+  const screenCount = (quote?.ledScreens.length ?? 0) + (quote?.lcdScreens.length ?? 0);
+  const next = () => {
+    // Configuring a screen without adding it saves nothing, and that is easy to miss — confirm before
+    // moving on from the Screens step.
+    if (step === SCREENS_STEP && screenCount === 0) {
+      unsaved.guard(() => setNoScreensPrompt(true));
+      return;
+    }
+    goStep(step + 1);
+  };
+
   if (error) return <div className="error">{error}</div>;
   if (!isNew && !quote) return <div className="muted">Loading…</div>;
 
@@ -194,40 +279,62 @@ export default function QuoteWizard() {
         </h1>
         {!isNew && (
           <span className="muted">
-            {quote!.currency?.code} {Number(quote!.grandTotal).toLocaleString()}
+            {quote!.currency?.code} {dollars(quote!.grandTotal)}
           </span>
         )}
       </div>
 
-      <div className="stepper">
-        {STEPS.map((s, i) => {
-          // In create mode only Details is reachable until the draft exists; later steps are disabled.
-          const locked = isNew && i > 0;
-          return (
-            <div
-              key={s}
-              className={`step${i === step ? ' active' : ''}${locked ? ' disabled' : ''}`}
-              style={locked ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
-              onClick={() => { if (!locked) setStep(i); }}
-            >
-              {i + 1}. {s}
+      {/* Feedback #29 / #24 / #57 — a sticky bar: clickable steps, Back / Next at the top, the section
+          of the page you are in, and (Select Screens) the screen being worked on — see #wizard-bar-slot. */}
+      <div ref={barRef} className="wizard-bar" style={{ top: headerH }}>
+        <div className="wizard-bar-row">
+          <div className="stepper" style={{ margin: 0 }}>
+            {STEPS.map((s, i) => {
+              // In create mode only Customer is reachable until the draft exists; later steps are disabled.
+              const locked = isNew && i > 0;
+              return (
+                <button
+                  type="button"
+                  key={s}
+                  className={`step${i === step ? ' active' : ''}${locked ? ' disabled' : ''}`}
+                  style={locked ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
+                  disabled={locked}
+                  aria-current={i === step ? 'step' : undefined}
+                  onClick={() => { if (!locked && i !== step) goStep(i); }}
+                >
+                  {i + 1}. {s}
+                </button>
+              );
+            })}
+          </div>
+          {section && <span className="wizard-section" title="The section of the page you are in">› {section}</span>}
+          {!isNew && (
+            <div className="wizard-bar-nav">
+              <button type="button" className="ghost" onClick={() => (step === 0 ? leaveQuote() : goStep(step - 1))}>
+                {step === 0 ? '← Quotes' : '← Back'}
+              </button>
+              {step < STEPS.length - 1 && (
+                <button type="button" className="primary" onClick={next}>Next →</button>
+              )}
             </div>
-          );
-        })}
+          )}
+        </div>
+        <div id="wizard-bar-slot" />
       </div>
 
       {/* In create mode there's no persisted quote yet, so the summary aside isn't shown. */}
       {isNew ? (
-        <>{step === 0 && <DetailsStep quote={quote} onChange={refetch} />}</>
+        <>{step === 0 && <DetailsStep quote={quote} part="customer" onChange={refetch} />}</>
       ) : (
         <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap', alignItems: 'flex-start' }}>
           <div style={{ flex: '1 1 480px', minWidth: 0 }}>
-            {step === 0 && <DetailsStep quote={quote} onChange={refetch} />}
-            {step === 1 && <SelectScreensStep quote={quote!} onChange={refetch} />}
-            {step === 2 && <LicenceStep quote={quote!} onChange={refetch} />}
-            {step === 3 && <ReviewStep quote={quote!} onChange={refetch} />}
+            {step === 0 && <DetailsStep quote={quote} part="customer" onChange={refetch} />}
+            {step === 1 && <DetailsStep quote={quote} part="job" onChange={refetch} />}
+            {step === SCREENS_STEP && <SelectScreensStep quote={quote!} onChange={refetch} />}
+            {step === 3 && <LicenceStep quote={quote!} onChange={refetch} />}
+            {step === 4 && <ReviewStep quote={quote!} onChange={refetch} />}
           </div>
-          {summaryOpen && <QuoteSummary quote={quote!} stepIndex={step} onHide={() => toggleSummary(false)} />}
+          {summaryOpen && <QuoteSummary quote={quote!} stepIndex={step} onHide={() => toggleSummary(false)} stickyTop={headerH + barH + 8} />}
           {/* When hidden, the restore control is a FIXED floating side-tab pinned to the right edge
               (position: fixed → out of flow), so the left panel reclaims the full width and no
               layout row is spent on it. */}
@@ -247,7 +354,7 @@ export default function QuoteWizard() {
       {noScreensPrompt && (
         <NoScreensDialog
           onCancel={() => setNoScreensPrompt(false)}
-          onContinue={() => { setNoScreensPrompt(false); setStep(step + 1); }}
+          onContinue={() => { setNoScreensPrompt(false); goStep(step + 1); }}
         />
       )}
 
@@ -255,27 +362,15 @@ export default function QuoteWizard() {
       <div className="step-actions">
         {/* On the first step there is no previous step to go to, but the button shouldn't be a dead
             end — Back then means "leave this quote", returning to the list. */}
-        <button onClick={() => (step === 0 ? router.push('/quotes') : setStep(step - 1))}>
+        <button onClick={() => (step === 0 ? leaveQuote() : goStep(step - 1))}>
           {step === 0 ? '← Back to quotes' : '← Back'}
         </button>
         {step < STEPS.length - 1 && (
           <>
-            <button className="ghost" onClick={() => setStep(step + 1)}>
+            <button className="ghost" onClick={() => goStep(step + 1)}>
               Skip
             </button>
-            <button
-              className="primary"
-              onClick={() => {
-                // Step 1 is Select Screens. Configuring a screen without pressing "+ Add screen"
-                // saves nothing, and that is easy to miss — confirm before moving on.
-                const screenCount = (quote?.ledScreens.length ?? 0) + (quote?.lcdScreens.length ?? 0);
-                if (step === 1 && screenCount === 0) {
-                  setNoScreensPrompt(true);
-                  return;
-                }
-                setStep(step + 1);
-              }}
-            >
+            <button className="primary" onClick={next}>
               Next →
             </button>
           </>
@@ -286,10 +381,15 @@ export default function QuoteWizard() {
   );
 }
 
+// Feedback #70 — money is shown in whole dollars only (no cents) everywhere on the quote. Display only:
+// stored values and inputs keep their full precision.
+function dollars(value: string | number | null | undefined): string {
+  return Math.round(Number(value ?? 0)).toLocaleString();
+}
+
 // A small helper: money formatted with the quote's currency code (falls back to a plain number).
 function fmtMoney(value: string | number | null | undefined, code?: string | null): string {
-  const n = Number(value ?? 0);
-  const s = n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  const s = dollars(value);
   return code ? `${code} ${s}` : s;
 }
 
@@ -310,7 +410,7 @@ function lcdSummaryLabel(s: LcdScreen, i: number): string {
 
 // Persistent, stage-aware right-hand summary of the live quote. Read-only; purely reflects `quote`
 // (+ the current step for emphasis). Shown only in edit mode (a real quote exists).
-function QuoteSummary({ quote, stepIndex, onHide }: { quote: Quote; stepIndex: number; onHide?: () => void }) {
+function QuoteSummary({ quote, stepIndex, onHide, stickyTop }: { quote: Quote; stepIndex: number; onHide?: () => void; stickyTop?: number }) {
   // Discount cap/threshold from the admin-maintained policy (same shape DetailsStep fetches). Fetched
   // once here so the summary can flag over-cap without lifting state through the wizard.
   const [capPct, setCapPct] = useState(12);
@@ -350,15 +450,16 @@ function QuoteSummary({ quote, stepIndex, onHide }: { quote: Quote; stepIndex: n
   const pct = total === 0 ? 0 : Math.round((satisfied / total) * 100);
 
   // Stage-aware emphasis: which section gets the accent border for the current step.
-  //  0 Details → Completeness · 1 Select Screens → Screens + Stats
-  //  2 Licences → Totals · 3 Review → Totals + Discount
+  //  0 Customer, 1 Job → Completeness · 2 Screens → Screens + Stats
+  //  3 Licence & Support → Totals · 4 Review → Totals + Discount
   // Discount follows its control: it is set in the Review step, against the final figure.
   const emph = (section: 'stats' | 'screens' | 'discount' | 'completeness' | 'totals'): boolean => {
     switch (stepIndex) {
-      case 0: return section === 'completeness';
-      case 1: return section === 'screens' || section === 'stats';
-      case 2: return section === 'totals';
-      case 3: return section === 'totals' || section === 'discount';
+      case 0:
+      case 1: return section === 'completeness';
+      case SCREENS_STEP: return section === 'screens' || section === 'stats';
+      case 3: return section === 'totals';
+      case 4: return section === 'totals' || section === 'discount';
       default: return false;
     }
   };
@@ -381,7 +482,8 @@ function QuoteSummary({ quote, stepIndex, onHide }: { quote: Quote; stepIndex: n
       style={{
         // Prefer ~300px; may shrink (not grow) so it wraps cleanly and never overflows narrow viewports.
         flex: '1 1 300px', maxWidth: 340, minWidth: 240,
-        position: 'sticky', top: 16, alignSelf: 'flex-start',
+        // Sits below the sticky page header + wizard bar (feedback #29) instead of sliding under them.
+        position: 'sticky', top: stickyTop ?? 16, alignSelf: 'flex-start',
       }}
     >
       <div className="card" style={{ marginBottom: 0 }}>
@@ -497,9 +599,16 @@ function QuoteSummary({ quote, stepIndex, onHide }: { quote: Quote; stepIndex: n
   );
 }
 
-function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () => Promise<void> }) {
+/**
+ * The quote header, shown as two wizard steps (new flow): `customer` (job reference, client, Account
+ * Exec, currency, sharing) and `job` (location, site, dates, notes, site context, commercial). Both
+ * parts share this one component, so there is a single save / auto-save / conflict path, and every
+ * save still sends the whole header (a part only hides the other part's fields, never clears them).
+ */
+function DetailsStep({ quote, part, onChange }: { quote: Quote | null; part: 'customer' | 'job'; onChange: () => Promise<void> }) {
   // Dual mode: `quote === null` → CREATE (no separate /quotes/new page); else EDIT the existing quote.
   const isNew = quote === null;
+  const isCustomer = part === 'customer';
   const router = useRouter();
   const canWrite = getRole() !== 'viewer';
   const [jobReference, setJobReference] = useState(quote?.jobReference ?? '');
@@ -511,16 +620,19 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
     quote?.requestedShippingDate ? quote.requestedShippingDate.slice(0, 10) : '',
   );
   const [siteAddress, setSiteAddress] = useState(quote?.siteAddress ?? '');
+  const [sitePostcode, setSitePostcode] = useState(quote?.sitePostcode ?? '');
   const [projectNotes, setProjectNotes] = useState(quote?.projectNotes ?? '');
   // AA1 — site/context intake fields (one-per-quote site details from the intake questionnaire).
-  const [airsideLandside, setAirsideLandside] = useState(quote?.airsideLandside ?? '');
+  // Feedback #6 — airside / landside is now asked per screen; keep any stored quote value on save.
+  const [airsideLandside] = useState(quote?.airsideLandside ?? '');
   // AA5 — software/hardware dependency intake fields (Group E).
   const [mediaPlayerSupply, setMediaPlayerSupply] = useState(quote?.mediaPlayerSupply ?? '');
   const [storeSizeSqm, setStoreSizeSqm] = useState(
     quote?.storeSizeSqm != null && quote.storeSizeSqm !== '' ? String(quote.storeSizeSqm) : '',
   );
   // AA6a — commercial intake fields (Group F).
-  const [priceSensitivity, setPriceSensitivity] = useState(quote?.priceSensitivity ?? '');
+  // #8 — no longer edited here; kept so a stored value is sent back unchanged.
+  const [priceSensitivity] = useState(quote?.priceSensitivity ?? '');
   const [budgetAud, setBudgetAud] = useState(
     quote?.budgetAud != null && quote.budgetAud !== '' ? String(quote.budgetAud) : '',
   );
@@ -555,6 +667,8 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
   const [locations, setLocations] = useState<Opt[]>([]);
   const [currencies, setCurrencies] = useState<Opt[]>([]);
   const [viewers, setViewers] = useState<Array<{ id: string; name: string; email: string }>>([]);
+  // Feedback #5 — Account Exec is picked from the portal's active users, shown with their role.
+  const [accountExecs, setAccountExecs] = useState<Array<{ id: string; name: string; role: string }>>([]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
@@ -577,7 +691,21 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       setCurrencies(cur);
       setViewers(v);
     });
+    api<Array<{ id: string; name: string; role: string }>>('/users/account-execs')
+      .then(setAccountExecs)
+      .catch(() => setAccountExecs([]));
   }, [canWrite]);
+
+  // Feedback #5 — drop-down options: "Name — Role" for every active user. The quote stores the NAME (the
+  // existing account_exec text column), so a value typed before this, or a user who has since been
+  // deactivated, is kept and shown as its own option instead of being silently cleared.
+  const roleLabel = (r: string) => r.charAt(0).toUpperCase() + r.slice(1);
+  const accountExecOptions = [
+    ...accountExecs.map((u) => ({ value: u.name, label: `${u.name} — ${roleLabel(u.role)}` })),
+    ...(accountExec.trim() && !accountExecs.some((u) => u.name === accountExec)
+      ? [{ value: accountExec, label: `${accountExec} (not a current user)` }]
+      : []),
+  ];
 
   // Lazy-load the clients table definition only when the drawer is first opened: `/admin/_meta`
   // describes every registry table, so there's no reason to pull it on every quote-details view.
@@ -632,7 +760,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
   // The shared PATCH path used by both the explicit Save button and the debounced auto-save. Always
   // sends the CURRENT lockVersion (refreshed by onChange after each success) so consecutive auto-saves
   // never trigger a self-inflicted 409 loop. On conflict it raises the banner and auto-save halts.
-  const persist = useCallback(async () => {
+  const persist = useCallback(async (): Promise<boolean> => {
     setBusy(true);
     setErr(null);
     setConflict(false);
@@ -646,6 +774,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       viewerUserIds: [...selectedViewers].map(Number),
       requestedShippingDate: requestedShippingDate || null,
       siteAddress: siteAddress.trim() ? siteAddress.trim() : null,
+      sitePostcode: sitePostcode.trim() ? sitePostcode.trim() : null,
       projectNotes: projectNotes.trim() ? projectNotes.trim() : null,
       // AA1 — site/context intake fields (null clears).
       airsideLandside: airsideLandside || null,
@@ -665,14 +794,14 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
     };
     try {
       if (isNew) {
-        // CREATE the draft, then continue straight to Select Screens (Details is shown only once).
+        // CREATE the draft from the Customer step, then continue to the Job step.
         // createQuoteSchema treats these fields as optional (not nullable), so drop null/empty values.
         const createBody = Object.fromEntries(
           Object.entries(body).filter(([, v]) => v !== null && !(Array.isArray(v) && v.length === 0)),
         );
         const created = await api<{ id: string }>('/quotes', { method: 'POST', body: JSON.stringify(createBody) });
         router.replace(`/quotes/${created.id}?step=1`);
-        return; // navigation unmounts this component
+        return true; // navigation unmounts this component
       }
       await api(`/quotes/${quote!.id}`, {
         method: 'PATCH',
@@ -682,14 +811,16 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       await onChange(); // refetch → quote.lockVersion advances, so the next save uses the new token.
       setAutoStatus('saved');
       setSavedAt(new Date().toLocaleTimeString());
+      return true;
     } catch (e) {
       setAutoStatus('idle');
       if (e instanceof ApiError && e.code === 'conflict') setConflict(true);
       else setErr(e instanceof Error ? e.message : 'Save failed');
+      return false;
     } finally {
       setBusy(false);
     }
-  }, [isNew, router, quote, jobReference, currencyCode, clientId, locationId, selectedViewers, requestedShippingDate, siteAddress, projectNotes, airsideLandside, mediaPlayerSupply, storeSizeSqm, priceSensitivity, budgetAud, tenureMonths, clientMustHaves, needsSolutionsEngineer, accountExec, onChange]);
+  }, [isNew, router, quote, jobReference, currencyCode, clientId, locationId, selectedViewers, requestedShippingDate, siteAddress, sitePostcode, projectNotes, airsideLandside, mediaPlayerSupply, storeSizeSqm, priceSensitivity, budgetAud, tenureMonths, clientMustHaves, needsSolutionsEngineer, accountExec, onChange]);
 
   const save = persist;
 
@@ -716,6 +847,30 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
     return () => clearTimeout(t);
   }, [isNew, dirty, conflict, canWrite, jobReference, persist]);
 
+  // Feedback #41 — an edit still waiting for the 1.5s auto-save would be dropped if the user moved to
+  // another step first (the timer dies with this step). Report it to the wizard guard, which offers
+  // "Save and continue" — that saves straight away. (Create mode is not guarded: nothing exists yet,
+  // and "Create & continue" is the only way forward.)
+  const unsavedGuard = useUnsavedGuard();
+  const detailsUnsaved = !isNew && canWrite && dirty && !conflict;
+  useEffect(() => {
+    unsavedGuard.setDirty(detailsUnsaved);
+  }, [detailsUnsaved, unsavedGuard.setDirty]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    unsavedGuard.registerSave(async () => {
+      if (!jobReference) {
+        setErr('A job reference is required before this quote can be saved.');
+        return false;
+      }
+      setDirty(false);
+      return persist();
+    });
+  });
+  useEffect(() => () => {
+    unsavedGuard.setDirty(false);
+    unsavedGuard.registerSave(null);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   // A viewer can't create a quote; guard the create route (the "+ New quote" button is writer-only).
   if (isNew && !canWrite) {
     return <div className="card"><p className="muted">You don't have permission to create a quote.</p></div>;
@@ -724,27 +879,13 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
   if (!canWrite && quote) {
     return (
       <div className="card">
-        <p className="muted">Quote header (read-only).</p>
+        <p className="muted">{isCustomer ? 'Customer details' : 'Job details'} (read-only).</p>
+        {isCustomer ? (<>
         <div className="grid3">
           <div><label>Job reference</label><input value={quote.jobReference} readOnly /></div>
           <div><label>Status</label><input value={quote.status} readOnly /></div>
           <div><label>Currency</label><input value={quote.currency?.code ?? ''} readOnly /></div>
-        </div>
-        <h4 style={{ margin: '16px 0 4px' }}>Project information</h4>
-        <div className="grid3">
-          <div><label>Install start date</label><input value={quote.requestedShippingDate ? quote.requestedShippingDate.slice(0, 10) : ''} readOnly /></div>
-          <div><label>Site address</label><input value={quote.siteAddress ?? ''} readOnly /></div>
-          {/* Discount is not shown on Details for writers, so it isn't shown here either — a viewer
-              reads it in the sidebar's Discount section and on the Review step. */}
-        </div>
-        <div style={{ marginTop: 8 }}>
-          <label>Project notes</label>
-          <textarea value={quote.projectNotes ?? ''} readOnly rows={3} style={{ width: '100%', fontFamily: 'inherit', fontSize: 13, padding: 8, boxSizing: 'border-box' }} />
-        </div>
-        <h4 style={{ margin: '16px 0 4px' }}>Site context</h4>
-        <div className="grid3">
           <div><label>Account exec</label><input value={quote.accountExec ?? ''} readOnly /></div>
-          <div><label>Airside / Landside</label><input value={quote.airsideLandside ?? ''} readOnly /></div>
         </div>
         <div style={{ marginTop: 12 }}>
           <label>Shared with viewers</label>
@@ -754,6 +895,20 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
               : <span className="muted">Not shared with any viewers.</span>}
           </div>
         </div>
+        </>) : (<>
+        <h4 style={{ margin: '16px 0 4px' }} data-section="Project information">Project information</h4>
+        <div className="grid3">
+          <div><label>Install start date</label><input value={quote.requestedShippingDate ? quote.requestedShippingDate.slice(0, 10) : ''} readOnly /></div>
+          <div><label>Site address</label><input value={quote.siteAddress ?? ''} readOnly /></div>
+          <div><label>Site postcode</label><input value={quote.sitePostcode ?? ''} readOnly /></div>
+          {/* Discount is not shown on Details for writers, so it isn't shown here either — a viewer
+              reads it in the sidebar's Discount section and on the Review step. */}
+        </div>
+        <div style={{ marginTop: 8 }}>
+          <label>Project notes</label>
+          <textarea value={quote.projectNotes ?? ''} readOnly rows={3} style={{ width: '100%', fontFamily: 'inherit', fontSize: 13, padding: 8, boxSizing: 'border-box' }} />
+        </div>
+        </>)}
       </div>
     );
   }
@@ -761,7 +916,9 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
   return (
     <div className="card">
       <div className="topbar">
-        <h3 style={{ margin: 0 }}>Quote details</h3>
+        <h3 style={{ margin: 0 }} data-section={isCustomer ? 'Customer details' : 'Job details'}>
+          {isCustomer ? 'Customer details' : 'Job details'}
+        </h3>
         <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           {autoStatus === 'saving' && <span className="muted">Saving…</span>}
           {autoStatus === 'saved' && (
@@ -770,6 +927,7 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
           {!isNew && <span className="muted" title="Optimistic-locking token; bumped on every change">v{quote!.lockVersion}</span>}
         </span>
       </div>
+      {isCustomer && (<>
       <div className="grid3">
         <div><label>Job reference</label><input value={jobReference} onChange={(e) => { setJobReference(e.target.value); setDirty(true); }} /></div>
         <div>
@@ -788,13 +946,13 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
           {clientMetaErr && <div className="error">{clientMetaErr}</div>}
         </div>
         <div>
-          <label>Location <span style={{ color: 'var(--danger, #dc2626)' }}>*</span></label>
+          <label>Account exec</label>
           <SearchSelect
-            value={locationId}
-            onChange={(v) => { setLocationId(v); setDirty(true); }}
+            value={accountExec}
+            onChange={(v) => { setAccountExec(v); setDirty(true); }}
             allowEmpty
-            placeholder="Select location…"
-            options={locations.map((l) => ({ value: l.id, label: l.name ?? '' }))}
+            placeholder="Select account exec…"
+            options={accountExecOptions}
           />
         </div>
         <div>
@@ -807,10 +965,33 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
         </div>
         <div><label>Status</label><input value={quote?.status ?? 'draft'} readOnly /></div>
       </div>
+      {viewers.length > 0 && (
+        <div style={{ marginTop: 12 }}>
+          <label>Share with viewers (read-only access)</label>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+            {viewers.map((v) => (
+              <label key={v.id} style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text)', cursor: 'pointer' }}>
+                <input type="checkbox" checked={selectedViewers.has(v.id)} onChange={() => toggleViewer(v.id)} style={{ width: 'auto' }} />
+                {v.name}
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+      </>)}
 
-      <h4 style={{ margin: '18px 0 4px' }}>Project information</h4>
-      <p className="muted" style={{ marginTop: 0 }}>Quote-level site &amp; commercial details.</p>
+      {!isCustomer && (<>
       <div className="grid3">
+        <div>
+          <label>Location <span style={{ color: 'var(--danger, #dc2626)' }}>*</span></label>
+          <SearchSelect
+            value={locationId}
+            onChange={(v) => { setLocationId(v); setDirty(true); }}
+            allowEmpty
+            placeholder="Select location…"
+            options={locations.map((l) => ({ value: l.id, label: l.name ?? '' }))}
+          />
+        </div>
         <div>
           {/* Label only — the column/field stays `requestedShippingDate`. Renaming the storage is a
               separate migration, and a CRM autofill source for this date is not built yet. */}
@@ -821,6 +1002,13 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
           <label>Site address</label>
           <input value={siteAddress} onChange={(e) => { setSiteAddress(e.target.value); setDirty(true); }} placeholder="e.g. 12 Site St, Sydney" />
         </div>
+        <div>
+          {/* A postcode listed in Reference data → Regional Uplifts uses that hourly uplift instead of
+              the location's. Applies to screens added or re-saved after the postcode is set. */}
+          <label>Site postcode</label>
+          <input value={sitePostcode} maxLength={10} inputMode="numeric" onChange={(e) => { setSitePostcode(e.target.value); setDirty(true); }} placeholder="e.g. 3030" />
+          <div className="muted" style={{ fontSize: 12 }}>Sets the regional labour uplift, if this postcode is listed.</div>
+        </div>
         {/* No discount field here at all — it belongs to the Review step, applied against the final
             figure. The sidebar's Discount section still shows the effective rate at every stage. */}
       </div>
@@ -829,32 +1017,8 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
         <textarea value={projectNotes} onChange={(e) => { setProjectNotes(e.target.value); setDirty(true); }} rows={3} style={{ width: '100%', fontFamily: 'inherit', fontSize: 13, padding: 8, boxSizing: 'border-box' }} placeholder="Internal project notes…" />
       </div>
 
-      {/* AA1 + intake-v2 — site/context intake fields (one-per-quote site details from the intake questionnaire). */}
-      <h4 style={{ margin: '18px 0 4px' }}>Site context</h4>
-      <p className="muted" style={{ marginTop: 0 }}>Intake / site-prep details captured for the install location.</p>
-      <div className="grid3">
-        <div>
-          <label>Account exec</label>
-          <input value={accountExec} onChange={(e) => { setAccountExec(e.target.value); setDirty(true); }} placeholder="Account exec / owner name" />
-        </div>
-        <div>
-          <label>Airside / Landside</label>
-          <SearchSelect
-            value={airsideLandside}
-            onChange={(v) => { setAirsideLandside(v); setDirty(true); }}
-            allowEmpty
-            placeholder="—"
-            options={[
-              { value: 'Airside', label: 'Airside' },
-              { value: 'Landside', label: 'Landside' },
-              { value: 'N/A', label: 'N/A' },
-            ]}
-          />
-        </div>
-      </div>
-
       {/* AA5 — software/hardware dependency intake fields (Group E). Descriptive; no pricing impact. */}
-      <h4 style={{ margin: '18px 0 4px' }}>Software &amp; dependencies</h4>
+      <h4 style={{ margin: '18px 0 4px' }} data-section="Software & dependencies">Software &amp; dependencies</h4>
       <p className="muted" style={{ marginTop: 0 }}>Media-player supply and store size (informational — feeds the PM handoff).</p>
       <div className="grid3">
         <div>
@@ -878,56 +1042,27 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
       </div>
 
       {/* AA6a — commercial intake (Group F). Advisory only; emphasises the matching G/B/B tier + feeds the PM handoff. */}
-      <h4 style={{ margin: '18px 0 4px' }}>Commercial</h4>
-      <p className="muted" style={{ marginTop: 0 }}>Price posture, budget, tenure, and client must-haves (advisory — emphasises the matching Good/Better/Best tier and feeds the PM handoff; no pricing effect).</p>
+      <h4 style={{ margin: '18px 0 4px' }} data-section="Commercial">Commercial</h4>
+      <p className="muted" style={{ marginTop: 0 }}>Budget, tenure and client must-haves (advisory — feeds the PM handoff; no pricing effect).</p>
+      {/* Feedback #8 — "Price sensitivity" removed from the form. A value already on a quote is still sent
+          back unchanged on save, so nothing stored is lost. */}
       <div className="grid3">
-        <div>
-          <label>Price sensitivity</label>
-          <SearchSelect
-            value={priceSensitivity}
-            onChange={(v) => { setPriceSensitivity(v as 'budget' | 'balanced' | 'premium' | ''); setDirty(true); }}
-            allowEmpty
-            placeholder="—"
-            options={[
-              { value: 'budget', label: 'Budget' },
-              { value: 'balanced', label: 'Balanced' },
-              { value: 'premium', label: 'Premium' },
-            ]}
-          />
-        </div>
         <div>
           <label>Budget (AUD)</label>
           <input type="number" min={0} step="0.01" value={budgetAud} onChange={(e) => { setBudgetAud(e.target.value); setDirty(true); }} placeholder="indicative" />
         </div>
         <div>
-          <label>Tenure (months)</label>
+          <label title="How long the client signs up for licences / support">Tenure (months)</label>
           <input type="number" min={0} value={tenureMonths} onChange={(e) => { setTenureMonths(e.target.value); setDirty(true); }} placeholder="e.g. 36" />
         </div>
       </div>
       <div style={{ marginTop: 8 }}>
-        <label>Client must-haves</label>
+        <label title="Anything the client insists on (brand, brightness, warranty…) — passed to the PM handoff">Client must-haves</label>
         <textarea rows={2} value={clientMustHaves} onChange={(e) => { setClientMustHaves(e.target.value); setDirty(true); }} placeholder="Assumed-but-not-separately-quoted requirements (folded into the register)." />
       </div>
-      <div style={{ marginTop: 8 }}>
-        <label style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text)', cursor: 'pointer' }}>
-          <input type="checkbox" checked={needsSolutionsEngineer} onChange={(e) => { setNeedsSolutionsEngineer(e.target.checked); setDirty(true); }} style={{ width: 'auto' }} />
-          Needs solutions engineer
-        </label>
-      </div>
-
-      {viewers.length > 0 && (
-        <div style={{ marginTop: 12 }}>
-          <label>Share with viewers (read-only access)</label>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-            {viewers.map((v) => (
-              <label key={v.id} style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text)', cursor: 'pointer' }}>
-                <input type="checkbox" checked={selectedViewers.has(v.id)} onChange={() => toggleViewer(v.id)} style={{ width: 'auto' }} />
-                {v.name}
-              </label>
-            ))}
-          </div>
-        </div>
-      )}
+      {/* Feedback #12 — "Needs solutions engineer" is hidden: Seen decides that from the quote check.
+          The stored value is still sent back unchanged on save, so existing quotes keep it. */}
+      </>)}
 
       {conflict && (
         <div className="error" style={{ marginTop: 12 }}>
@@ -954,11 +1089,9 @@ function DetailsStep({ quote, onChange }: { quote: Quote | null; onChange: () =>
         )}
         {/* Advisory, not a blocker: these are needed to APPROVE the quote, and the work saves without
             them. Deliberately not danger-red — nothing here is stopping the user. */}
-        {jobReference && detailsIncomplete && (
+        {jobReference && detailsIncomplete && (isCustomer ? !clientId : !locationId) && (
           <span className="muted" style={{ alignSelf: 'center' }}>
-            Still to add before approval:{' '}
-            {!clientId && !locationId ? 'client and location' : !clientId ? 'client' : 'location'}. You can save now and
-            finish later.
+            Still to add before approval: {isCustomer ? 'client' : 'location'}. You can save now and finish later.
           </span>
         )}
       </div>
@@ -1076,6 +1209,49 @@ const LED_OPTION_TABLES = [
   { key: 'coatingId', slug: 'coating-options', label: 'Coating' }, // AA4 — protective / gold coating
 ] as const;
 type LedOptionKey = (typeof LED_OPTION_TABLES)[number]['key'];
+/** Frame + trim are shown in their own "Metalwork" group (with back cover), not with the other options. */
+const METALWORK_KEYS: readonly LedOptionKey[] = ['frameId', 'trimId'];
+/** New flow sections for the other LED options (GOB is chosen as the Module type in Screen details). */
+const FREIGHT_KEYS: readonly LedOptionKey[] = ['freightOptionId'];
+const INSTALL_KEYS: readonly LedOptionKey[] = ['installMethodId', 'hangingBarId', 'engineeringId', 'accessEquipmentId'];
+const EXTRAS_KEYS: readonly LedOptionKey[] = ['warrantyId', 'serviceHoursId', 'coatingId'];
+
+/**
+ * Metalwork — frame, trim and back cover together (feedback 01/12). Pricing is unchanged: the frame
+ * and trim are still the screen's FKs, and a ticked back cover still adds the chosen frame's
+ * back-cover cost. The hint says whether the chosen frame takes a back cover at all.
+ */
+function MetalworkFields(props: {
+  frameId: string; trimId: string; backCover: boolean;
+  frames: Opt[]; trims: Opt[]; disabled?: boolean;
+  onFrame: (v: string) => void; onTrim: (v: string) => void; onBackCover: (v: boolean) => void;
+}) {
+  const frame = props.frames.find((f) => f.id === props.frameId);
+  const takesBackCover = !!frame && Number(frame.backcoverCost ?? 0) > 0;
+  const hint = !frame
+    ? 'Pick a frame first — the back cover is priced from the frame.'
+    : takesBackCover
+      ? 'This frame takes a back cover — tick to add it to the price.'
+      : 'This frame has no separate back cover.';
+  const opts = (rows: Opt[]) => rows.map((o) => ({ value: o.id, label: o.name ?? o.model ?? '' }));
+  return (
+    <div className="grid3">
+      <div>
+        <label>Frame</label>
+        <SearchSelect value={props.frameId} onChange={props.onFrame} allowEmpty placeholder="Select frame…" options={opts(props.frames)} disabled={props.disabled} />
+      </div>
+      <div>
+        <label>Trim</label>
+        <SearchSelect value={props.trimId} onChange={props.onTrim} allowEmpty placeholder="Select trim…" options={opts(props.trims)} disabled={props.disabled} />
+      </div>
+      <div>
+        <label>Back cover</label>
+        <input type="checkbox" checked={props.backCover} disabled={props.disabled} onChange={(e) => props.onBackCover(e.target.checked)} style={{ width: 'auto' }} />
+        <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>{hint}</p>
+      </div>
+    </div>
+  );
+}
 
 // The four LED component pickers. Each maps a ledComponentSchema `componentType` to its catalog
 // admin table (served by GET /admin/<slug>?take=200 → { rows }) and to the single id field the
@@ -1185,6 +1361,64 @@ const draftTime = (iso: string): string => {
   return Number.isNaN(d.getTime()) ? 'earlier' : d.toLocaleString();
 };
 
+/** Feedback #37 — space around a screen: one value for all sides, or each side separately. */
+type SpaceSides = { same: boolean; top: string; bottom: string; left: string; right: string };
+const numStr = (v: number | null | undefined) => (v != null ? String(v) : '');
+function initSpaceSides(s?: { spaceTopMm?: number | null; spaceBottomMm?: number | null; spaceLeftMm?: number | null; spaceRightMm?: number | null } | null): SpaceSides {
+  const top = numStr(s?.spaceTopMm), bottom = numStr(s?.spaceBottomMm), left = numStr(s?.spaceLeftMm), right = numStr(s?.spaceRightMm);
+  return { same: !(top || bottom || left || right), top, bottom, left, right };
+}
+/** Request fields for the space + airside inputs. "Same on all sides" sends one value; otherwise the four sides. */
+function siteBody(spaceAll: string, sides: SpaceSides, airsideLandside: string): Record<string, unknown> {
+  const n = (v: string) => (v.trim() !== '' ? Number(v) : undefined);
+  const body: Record<string, unknown> = sides.same
+    ? { spaceAroundScreenMm: n(spaceAll) }
+    : { spaceTopMm: n(sides.top), spaceBottomMm: n(sides.bottom), spaceLeftMm: n(sides.left), spaceRightMm: n(sides.right) };
+  if (airsideLandside) body.airsideLandside = airsideLandside;
+  return Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined));
+}
+function SpaceAirsideFields({ spaceAll, setSpaceAll, sides, setSides, airsideLandside, setAirsideLandside }: {
+  spaceAll: string; setSpaceAll: (v: string) => void;
+  sides: SpaceSides; setSides: (v: SpaceSides) => void;
+  airsideLandside: string; setAirsideLandside: (v: string) => void;
+}) {
+  const side = (k: 'top' | 'bottom' | 'left' | 'right', label: string) => (
+    <div key={k}>
+      <label>Space {label} (mm)</label>
+      <input type="number" min={0} value={sides[k]} onChange={(e) => setSides({ ...sides, [k]: e.target.value })} placeholder="e.g. 50" />
+    </div>
+  );
+  return (<>
+    <div>
+      <label title="Airport sites: is THIS screen airside (past security) or landside?">Airside / Landside</label>
+      <SearchSelect
+        value={airsideLandside}
+        onChange={setAirsideLandside}
+        allowEmpty
+        placeholder="—"
+        options={[
+          { value: 'Airside', label: 'Airside' },
+          { value: 'Landside', label: 'Landside' },
+          { value: 'N/A', label: 'N/A' },
+        ]}
+      />
+    </div>
+    <div>
+      <label title="Clearance around THIS screen — determines whether an articulated bracket is needed">
+        Space around screen (mm)
+      </label>
+      {sides.same
+        ? <input type="number" min={0} value={spaceAll} onChange={(e) => setSpaceAll(e.target.value)} placeholder="e.g. 50" />
+        : <div className="muted" style={{ fontSize: 12, padding: '8px 0' }}>Set per side below</div>}
+      <label style={{ display: 'flex', gap: 6, alignItems: 'center', fontWeight: 400, marginTop: 4 }}>
+        <input type="checkbox" checked={sides.same} onChange={(e) => setSides({ ...sides, same: e.target.checked })} style={{ width: 'auto' }} />
+        Same on all sides
+      </label>
+    </div>
+    {!sides.same && <>{side('top', 'top')}{side('bottom', 'bottom')}{side('left', 'left')}{side('right', 'right')}</>}
+  </>);
+}
+
 /** The user-entered half of the LED add form — everything worth keeping mid-build. */
 interface LedScreenDraft {
   productId: string; name: string; w: string; h: string; rotate: boolean;
@@ -1194,6 +1428,7 @@ interface LedScreenDraft {
   backCover: boolean; recessDepthMm: string;
   sunExposure: string; wallSubstrate: string; controllerLocation: string;
   spaceAroundScreenMm: string; sharedDevicePlayers: string; sharedDeviceScreens: string;
+  spaceSides?: SpaceSides; airsideLandside?: string;
   frameNote: string; serviceDescriptionSuffix: string;
   flatnessRequired: boolean;
 }
@@ -1255,14 +1490,34 @@ const CONFIG_COLUMNS: Array<{ key: ConfigSortKey; label: string; num?: boolean }
   { key: 'confidence', label: 'Confidence', num: true },
 ];
 
-// U9: the free-text haystack for a config row — human-readable fields joined + lowercased.
+// U9: the free-text haystack for a config row — every column shown in the table, joined + lowercased.
+// Feedback #28 — it now also carries pixel pitch ("1.8", "p1.8", "1.8mm"), resolution, cabinets,
+// fill, lead time, confidence and the Cut? / GOB / curved / transparent flags, so any string a user
+// can see in the row refines the list.
 function configSearchText(o: ConfigOption): string {
+  const pitch = Number.isFinite(o.pixelPitchMm) && o.pixelPitchMm > 0 ? String(o.pixelPitchMm) : '';
   return [
     o.model, o.manufacturerName, o.ratioLabel,
     `${o.widthMm}×${o.heightMm}`, `${o.widthMm}x${o.heightMm}`,
     o.sizeMode, sizeLabel(o), toleranceLabel(o),
     o.rotated ? 'rotated rot' : '',
+    pitch && `${pitch} p${pitch} ${pitch}mm`,
+    `${o.resolutionWpx}×${o.resolutionHpx}`, `${o.resolutionWpx}x${o.resolutionHpx}`,
+    `${o.cabinetsWide}x${o.cabinetsHigh}`, `${o.cabinetCount} cabinets`,
+    `${o.fillPercent}%`,
+    o.leadTimeDays != null ? `${o.leadTimeDays}d ${o.leadTimeDays} days` : '',
+    `${o.confidence}`,
+    o.cutCabinetSuggested ? 'cut' : 'no cut',
+    o.gobRecommended ? 'gob' : '',
+    o.supportsCurved ? 'curved' : '',
+    o.isTransparent ? 'transparent' : '',
   ].filter(Boolean).join(' ').toLowerCase();
+}
+
+/** Feedback #28 — every word typed must appear somewhere in the row ("zonepro 1.8" = ZonePro AND 1.8mm). */
+function configMatches(o: ConfigOption, query: string): boolean {
+  const hay = configSearchText(o);
+  return query.split(/\s+/).filter(Boolean).every((word) => hay.includes(word));
 }
 
 // U9: extract the comparable value for a sort key. Numeric keys → number|null; text/bool → string|null.
@@ -1455,7 +1710,7 @@ function NoScreensDialog({ onCancel, onContinue }: { onCancel: () => void; onCon
         <h3 id="no-screens-title" style={{ marginTop: 0 }}>No screens added to this quote</h3>
         <p className="muted" style={{ marginTop: 0 }}>
           This quote has no LED or LCD screens. If you configured one, remember that it is only saved
-          once you choose <strong>+ Add screen</strong> — configuring alone does not add it.
+          once you choose <strong>Add LED screen to quote</strong> (or <strong>Add LCD screen to quote</strong>) — configuring alone does not add it.
         </p>
         <p className="muted">
           Screens are optional: you can continue, and the quote will price only its licences and services.
@@ -1498,8 +1753,8 @@ function UnsavedScreenDialog({ from, to, hasUnsavedSelection, onCancel, onDiscar
         </h3>
         <p className="muted" style={{ marginTop: 0 }}>
           {hasUnsavedSelection
-            ? `You have configured a ${from} screen but not added it to the quote. Selecting a product is not the same as adding it — choose "+ Add screen" to save it.`
-            : `This quote has no ${from} screens. If you meant to add one, configure it and choose "+ Add screen" before switching.`}
+            ? `You have configured a ${from} screen but not added it to the quote. Selecting a product is not the same as adding it — choose "Add ${from} screen to quote" to save it.`
+            : `This quote has no ${from} screens. If you meant to add one, configure it and choose "Add ${from} screen to quote" before switching.`}
         </p>
         <p className="muted">
           {hasUnsavedSelection
@@ -1553,12 +1808,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   const isEditing = !!editScreen;
   const [products, setProducts] = useState<Opt[]>([]);
   const [productId, setProductId] = useState(editScreen?.ledProductId != null ? String(editScreen.ledProductId) : '');
-  // A picked product that hasn't been added yet is work the user would silently lose on a type
-  // switch — surface it to the parent so it can warn before discarding the form.
-  useEffect(() => {
-    onDirtyChange?.(!!productId && !editScreen);
-    return () => onDirtyChange?.(false);
-  }, [productId, editScreen, onDirtyChange]);
+  // Unsaved-work tracking (a picked-but-not-added product, or any field changed) lives just above
+  // this form's JSX — feedback #41 / #58.
   const [name, setName] = useState(editScreen?.screenName ?? '');
   const [w, setW] = useState(editScreen?.desiredWidthMm != null ? String(editScreen.desiredWidthMm) : '1120');
   const [h, setH] = useState(editScreen?.desiredHeightMm != null ? String(editScreen.desiredHeightMm) : '1920');
@@ -1663,10 +1914,20 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   );
   // AA1 — recess/cavity depth (mm); descriptive site-prep detail.
   const [recessDepthMm, setRecessDepthMm] = useState(editScreen?.recessDepthMm != null ? String(editScreen.recessDepthMm) : '');
-  const [sunExposure, setSunExposure] = useState(editScreen?.sunExposure ?? '');
+  // Feedback #35 — one sun question per screen. A screen saved before this only had the questionnaire's
+  // "Direct sunlight?" answer, so that seeds the field when the screen has no sun exposure yet.
+  const [sunExposure, setSunExposure] = useState(
+    editScreen?.sunExposure ?? (editScreen?.intakeAnswers?.directSunlight === 'Yes' ? 'Direct' : ''),
+  );
+  // New-flow screen requirements (feedback 01/12) — filters for the screen finder.
+  const [serviceType, setServiceType] = useState<'either' | 'front' | 'rear'>('either'); // #46
+  const [moduleType, setModuleType] = useState<'any' | 'smd' | 'gob' | 'cob'>('any'); // #22, #34
+  const [allowCut, setAllowCut] = useState(true); // #26, #50
   const [wallSubstrate, setWallSubstrate] = useState(editScreen?.wallSubstrate ?? '');
   const [controllerLocation, setControllerLocation] = useState(editScreen?.controllerLocation ?? '');
   const [spaceAroundScreenMm, setSpaceAroundScreenMm] = useState(editScreen?.spaceAroundScreenMm != null ? String(editScreen.spaceAroundScreenMm) : '');
+  const [spaceSides, setSpaceSides] = useState<SpaceSides>(() => initSpaceSides(editScreen)); // #37
+  const [airsideLandside, setAirsideLandside] = useState(editScreen?.airsideLandside ?? ''); // #6
   const [sharedDevicePlayers, setSharedDevicePlayers] = useState(editScreen?.sharedDevicePlayers != null ? String(editScreen.sharedDevicePlayers) : '');
   const [sharedDeviceScreens, setSharedDeviceScreens] = useState(editScreen?.sharedDeviceScreens != null ? String(editScreen.sharedDeviceScreens) : '');
   const [frameNote, setFrameNote] = useState(editScreen?.frameNote ?? '');
@@ -1715,7 +1976,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     components, selectedOpts,
     backCover, recessDepthMm,
     sunExposure, wallSubstrate, controllerLocation,
-    spaceAroundScreenMm, sharedDevicePlayers, sharedDeviceScreens,
+    spaceAroundScreenMm, sharedDevicePlayers, sharedDeviceScreens, spaceSides, airsideLandside,
     frameNote, serviceDescriptionSuffix,
     flatnessRequired,
   });
@@ -1737,6 +1998,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     setBackCover(d.backCover); setRecessDepthMm(d.recessDepthMm);
     setSunExposure(d.sunExposure); setWallSubstrate(d.wallSubstrate);
     setControllerLocation(d.controllerLocation); setSpaceAroundScreenMm(d.spaceAroundScreenMm);
+    if (d.spaceSides) setSpaceSides(d.spaceSides);
+    setAirsideLandside(d.airsideLandside ?? '');
     setSharedDevicePlayers(d.sharedDevicePlayers); setSharedDeviceScreens(d.sharedDeviceScreens);
     setFrameNote(d.frameNote); setServiceDescriptionSuffix(d.serviceDescriptionSuffix);
     setFlatnessRequired(d.flatnessRequired);
@@ -1844,32 +2107,46 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     return { w, h };
   };
 
-  // Workbook rule (E11/E12): orientation + ratio + one dimension → fill the other so the longer axis
-  // matches orientation (Landscape → width is the long axis; Portrait → height is the long axis).
-  // Editing one dimension recomputes the other; both stay editable (the user can override).
-  const recalcDim = (changed: 'w' | 'h', value: string, ori = orientation, ratioId = aspectRatioId) => {
-    const ratio = parseRatio(ratios.find((r) => r.id === ratioId)?.ratioLabel);
+  // Aspect ratio + one dimension → fill the other (both stay editable; the user can override).
+  // Feedback #15 — LED has no Orientation field any more: the ratio is read as width:height as listed
+  // (16:9 = landscape, 9:16 = portrait — both are in the ratio list), and the stored orientation is
+  // worked out from the dimensions on save (see ledOrientation).
+  // Feedback #16 — the opening is what was measured: picking the Required aspect ratio no longer
+  // overwrites it. The form shows the current ratio instead, with the nearest larger / smaller size
+  // that hits the required ratio, and the screen finder keeps builds within ±3% of it.
+  const recalcDim = (changed: 'w' | 'h', value: string) => {
     if (changed === 'w') setW(value);
     else setH(value);
-    if (!ratio || !ori) return;
-    const minSide = Math.min(ratio.w, ratio.h);
-    const maxSide = Math.max(ratio.w, ratio.h);
-    const n = Number(value);
-    if (!(n > 0)) return;
-    if (ori === 'Landscape') {
-      // width is the long axis → height = width * (short/long)
-      if (changed === 'w') setH(String(Math.round(n * (minSide / maxSide))));
-      else setW(String(Math.round(n * (maxSide / minSide))));
-    } else {
-      // Portrait: height is the long axis → width = height * (short/long)
-      if (changed === 'h') setW(String(Math.round(n * (minSide / maxSide))));
-      else setH(String(Math.round(n * (maxSide / minSide))));
-    }
   };
+  const onRatioChange = (v: string) => setAspectRatioId(v);
+  const RATIO_TOLERANCE = 0.03; // Seen: a ratio doesn't need to be exact — ±3%
+  const reqRatio = parseRatio(ratios.find((r) => r.id === aspectRatioId)?.ratioLabel);
+  const requiredRatio = reqRatio ? reqRatio.w / reqRatio.h : null;
+  const currentRatio = Number(w) > 0 && Number(h) > 0 ? Number(w) / Number(h) : null;
+  const ratioOk = requiredRatio && currentRatio ? Math.abs(currentRatio / requiredRatio - 1) <= RATIO_TOLERANCE + 1e-9 : null;
+  const ratioSuggestions = (() => {
+    if (!requiredRatio || !currentRatio) return null;
+    const keepWidth = { w: Math.round(Number(w)), h: Math.round(Number(w) / requiredRatio) };
+    const keepHeight = { w: Math.round(Number(h) * requiredRatio), h: Math.round(Number(h)) };
+    return keepWidth.w * keepWidth.h >= keepHeight.w * keepHeight.h
+      ? { larger: keepWidth, smaller: keepHeight }
+      : { larger: keepHeight, smaller: keepWidth };
+  })();
+  // New-flow requirements sent to every screen search (best fit, Good/Better/Best and manual).
+  const requirementsBody = () => ({
+    serviceType,
+    moduleType,
+    allowCutCabinets: allowCut,
+    ...(requiredRatio ? { requiredRatio } : {}),
+  });
+  // Orientation is no longer asked for an LED screen (feedback #15) — it follows the dimensions.
+  const ledOrientation = Number(w) > 0 && Number(h) > 0 ? (Number(w) >= Number(h) ? 'Landscape' : 'Portrait') : orientation;
 
-  // Re-run the auto-calc from the current width when orientation/ratio changes.
-  const onOrientationChange = (v: string) => { setOrientation(v); recalcDim('w', w, v, aspectRatioId); };
-  const onRatioChange = (v: string) => { setAspectRatioId(v); recalcDim('w', w, orientation, v); };
+  // Feedback #35 — the questionnaire's "Direct sunlight?" is no longer asked: it follows the screen's
+  // Sun exposure (Direct → Yes), so the high-brightness selection rule (r95) still fires.
+  const intakeToSend: LedIntakeInput = sunExposure
+    ? { ...intake, directSunlight: sunExposure === 'Direct' ? 'Yes' : 'No' }
+    : intake;
 
   // W0: the selection query body shared by configure() and loadTiers(). Environment + viewing
   // distance are optional and only sent when set; intake is passed for tree-based selection.
@@ -1878,9 +2155,10 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     desiredHeightMm: Number(h),
     allowRotation: rotate,
     ignoreClientRatios,
-    intake,
+    intake: intakeToSend,
     environment: intake.environment ? intake.environment.toLowerCase() : environment ? environment : undefined,
     ...(Number(viewingDistanceM) > 0 ? { viewingDistanceM: Number(viewingDistanceM) } : {}),
+    ...requirementsBody(),
   });
 
   const configure = async () => {
@@ -1951,6 +2229,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
             desiredHeightMm: Number(h),
             allowRotation: rotate,
             ignoreClientRatios,
+            // Requirements still apply to a manual choice — only the questionnaire is ignored.
+            ...requirementsBody(),
           }),
         },
       );
@@ -2035,46 +2315,48 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       return { componentType: c.componentType, [def.idField as LedComponentIdField]: Number(c.itemId), qty: c.qty };
     });
 
+  // Everything on the form except the product + rotation: the add/save body, and what the
+  // "Choose the screen" list prices each candidate with (new flow, #27).
+  const screenBody = (): Record<string, unknown> => {
+    // Selected option FKs (omit empties), housing/notes — all carried in the one add POST/PUT.
+    const optionFks: Record<string, number> = {};
+    for (const t of LED_OPTION_TABLES) if (selectedOpts[t.key]) optionFks[t.key] = Number(selectedOpts[t.key]);
+    return {
+      screenName: name || undefined,
+      desiredWidthMm: Number(w),
+      desiredHeightMm: Number(h),
+      intakeAnswers: intakeToSend,
+      // S1 inputs (only sent when set).
+      ...(ledOrientation ? { orientation: ledOrientation } : {}),
+      ...(aspectRatioId ? { aspectRatioId: Number(aspectRatioId) } : {}),
+      components: componentPayload(),
+      // Options & services FKs (only the selected ones).
+      ...optionFks,
+      backCover,
+      labourHoursOverride:
+        hoursMode === 'manual' && labourHoursOverride.trim() !== '' ? Number(labourHoursOverride) : null,
+      sharedController,
+      ...(recessDepthMm.trim() !== '' ? { recessDepthMm: Number(recessDepthMm) } : {}),
+      ...(sunExposure ? { sunExposure } : {}),
+      ...(wallSubstrate.trim() ? { wallSubstrate: wallSubstrate.trim() } : {}),
+      ...(controllerLocation.trim() ? { controllerLocation: controllerLocation.trim() } : {}),
+      ...siteBody(spaceAroundScreenMm, spaceSides, airsideLandside), // #6, #37
+      ...(sharedDevicePlayers.trim() !== '' ? { sharedDevicePlayers: Number(sharedDevicePlayers) } : {}),
+      ...(sharedDeviceScreens.trim() !== '' ? { sharedDeviceScreens: Number(sharedDeviceScreens) } : {}),
+      ...(frameNote.trim() ? { frameNote: frameNote.trim() } : {}),
+      ...(serviceDescriptionSuffix.trim() ? { serviceDescriptionSuffix: serviceDescriptionSuffix.trim() } : {}),
+      flatnessRequired,
+    };
+  };
+
   const addScreen = async () => {
     setBusy(true);
     setErr(null);
     try {
-      // Selected option FKs (omit empties), housing/notes — all carried in the one add POST/PUT.
-      const optionFks: Record<string, number> = {};
-      for (const t of LED_OPTION_TABLES) if (selectedOpts[t.key]) optionFks[t.key] = Number(selectedOpts[t.key]);
-      // A COB panel is sealed at manufacture: drop any coating carried over from a previously
-      // selected non-COB product, so it can never be charged for one.
-      if (selectedIsCob) delete optionFks.coatingId;
-      // GOB-included product: the coating is already in its price — never send a chargeable one.
-      if (selectedGobIncluded) delete optionFks.coatingId;
-      const body = {
-        screenName: name || undefined,
-        ledProductId: Number(productId),
-        desiredWidthMm: Number(w),
-        desiredHeightMm: Number(h),
-        rotateCabinets: rotate,
-        intakeAnswers: intake,
-        // S1 inputs (only sent when set).
-        ...(orientation ? { orientation } : {}),
-        ...(aspectRatioId ? { aspectRatioId: Number(aspectRatioId) } : {}),
-        components: componentPayload(),
-        // Options & services FKs (only the selected ones).
-        ...optionFks,
-        backCover,
-        labourHoursOverride:
-          hoursMode === 'manual' && labourHoursOverride.trim() !== '' ? Number(labourHoursOverride) : null,
-        sharedController,
-        ...(recessDepthMm.trim() !== '' ? { recessDepthMm: Number(recessDepthMm) } : {}),
-        ...(sunExposure ? { sunExposure } : {}),
-        ...(wallSubstrate.trim() ? { wallSubstrate: wallSubstrate.trim() } : {}),
-        ...(controllerLocation.trim() ? { controllerLocation: controllerLocation.trim() } : {}),
-        ...(spaceAroundScreenMm.trim() !== '' ? { spaceAroundScreenMm: Number(spaceAroundScreenMm) } : {}),
-        ...(sharedDevicePlayers.trim() !== '' ? { sharedDevicePlayers: Number(sharedDevicePlayers) } : {}),
-        ...(sharedDeviceScreens.trim() !== '' ? { sharedDeviceScreens: Number(sharedDeviceScreens) } : {}),
-        ...(frameNote.trim() ? { frameNote: frameNote.trim() } : {}),
-        ...(serviceDescriptionSuffix.trim() ? { serviceDescriptionSuffix: serviceDescriptionSuffix.trim() } : {}),
-        flatnessRequired,
-      };
+      const body: Record<string, unknown> = { ...screenBody(), ledProductId: Number(productId), rotateCabinets: rotate };
+      // A COB panel is sealed at manufacture, and a GOB-included product already carries its coating:
+      // never send a chargeable coating for either (one may be left over from a previous product).
+      if (selectedIsCob || selectedGobIncluded) delete body.coatingId;
       if (isEditing && editScreen) {
         // V4 full re-edit — PUT the whole body (qty is preserved server-side when omitted).
         await api(`/quotes/${quote.id}/led-screens/${editScreen.id}`, { method: 'PUT', body: JSON.stringify(body) });
@@ -2083,9 +2365,10 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       }
       if (isEditing) {
         // Exit edit mode → parent resets the form back to a clean add flow + refetches.
+        formDirty.reset();
         await onChange();
         onCancelEdit?.();
-        return;
+        return true;
       }
       // The screen is on the quote now, so the local draft has served its purpose.
       clearDraft('led', quote.id);
@@ -2133,9 +2416,12 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       setCaveats([]);
       setPrimaryRecommendationText(null);
       setAccordionOpen(true);
+      formDirty.reset();
       await onChange();
+      return true;
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Failed');
+      return false;
     } finally {
       setBusy(false);
     }
@@ -2197,8 +2483,169 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       ? Math.abs(widthMmNum / heightMmNum - 16 / 9) < 0.05 || Math.abs(heightMmNum / widthMmNum - 16 / 9) < 0.05
       : false;
 
+  // Feedback #41 / #58 — unsaved work on this form: a picked product not yet added, or any field
+  // changed since the user started editing. Reported to the type switch (onDirtyChange) and to the
+  // wizard-wide guard, which also gets this form's save for "Save and continue" / the floating bar.
+  const unsaved = useUnsavedGuard();
+  const formDirty = useFormDirty(collectDraft());
+  const isDirty = (!editScreen && !!productId) || formDirty.dirty;
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    unsaved.setDirty(isDirty);
+  }, [isDirty, onDirtyChange, unsaved.setDirty]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => {
+    onDirtyChange?.(false);
+    unsaved.setDirty(false);
+    unsaved.registerSave(null);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    unsaved.registerSave(async () => {
+      if (!canAddSpecific) {
+        setErr(`Before this screen can be saved: ${missing.join(', ')}.`);
+        return false;
+      }
+      return addScreen();
+    });
+  });
+
+  // ── New flow, "Choose the screen" (#27): the full installed price of each listed build ──
+  // Priced by the API with everything chosen above (freight, metalwork, installation, extras), saving
+  // nothing. Re-priced automatically when those choices change; only the rows on show are priced.
+  type CandidatePrice = { unitSell: string | null; totalSell: string | null; error: string | null };
+  const [candidatePrices, setCandidatePrices] = useState<Record<string, CandidatePrice>>({});
+  const [pricingBusy, setPricingBusy] = useState(false);
+  const candKey = (productId: string, rotated: boolean) => `${productId}:${rotated ? 1 : 0}`;
+  const shownCandidates: ConfigOption[] = [];
+  if (options) {
+    const banded = withinBand(options, selectedBand);
+    const q = configSearch.trim().toLowerCase();
+    shownCandidates.push(...sortConfigs(q ? banded.filter((o) => configMatches(o, q)) : banded, sortKey, sortDir).slice(0, 50));
+  }
+  if (tiers) shownCandidates.push(...withinBand(tiers, selectedBand));
+  const uniqueCandidates = [...new Map(shownCandidates.map((o) => [candKey(o.productId, o.rotated), o])).values()].slice(0, 60);
+  const priceQty = editScreen?.qty && editScreen.qty > 1 ? editScreen.qty : 1;
+  // Text-only fields (name, notes) don't change the price, so typing them doesn't trigger a re-price.
+  const { screenName: _n, frameNote: _f, serviceDescriptionSuffix: _s, wallSubstrate: _w, controllerLocation: _c, ...pricedFields } = screenBody();
+  const pricingInputs = JSON.stringify({ screen: pricedFields, qty: priceQty });
+  const pricingCandidates = JSON.stringify(uniqueCandidates.map((o) => [o.productId, o.rotated, o.suggestedControllerId ?? null, o.controllerCount ?? 1]));
+  const lastPricingInputs = useRef('');
+  useEffect(() => {
+    if (uniqueCandidates.length === 0 || !(Number(w) > 0) || !(Number(h) > 0)) return;
+    // The choices above changed → every shown price is stale; otherwise only price rows not yet priced.
+    const inputsChanged = lastPricingInputs.current !== pricingInputs;
+    const todo = inputsChanged ? uniqueCandidates : uniqueCandidates.filter((o) => !candidatePrices[candKey(o.productId, o.rotated)]);
+    if (todo.length === 0) return;
+    let cancelled = false;
+    const t = setTimeout(async () => {
+      setPricingBusy(true);
+      try {
+        const res = await api<{ prices: Array<CandidatePrice & { productId: string; rotated: boolean }> }>(
+          `/quotes/${quote.id}/screens/candidate-prices`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              screen: { ...JSON.parse(pricingInputs).screen, qty: priceQty },
+              candidates: todo.map((o) => ({
+                productId: Number(o.productId),
+                rotated: o.rotated,
+                ...(o.suggestedControllerId ? { controllerId: Number(o.suggestedControllerId), controllerCount: Math.max(1, o.controllerCount ?? 1) } : {}),
+              })),
+            }),
+          },
+        );
+        if (cancelled) return;
+        lastPricingInputs.current = pricingInputs;
+        setCandidatePrices((prev) => {
+          const next = inputsChanged ? {} : { ...prev };
+          for (const p of res.prices) next[candKey(p.productId, p.rotated)] = p;
+          return next;
+        });
+      } catch {
+        // Prices are a guide; the list still works without them (the screen is priced when added).
+      } finally {
+        if (!cancelled) setPricingBusy(false);
+      }
+    }, 600);
+    return () => { cancelled = true; clearTimeout(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pricingInputs, pricingCandidates, quote.id]);
+  const fmtMoney = (v: string) => `$${dollars(v)}`;
+  const installedPrice = (productId: string, rotated: boolean) => {
+    const p = candidatePrices[candKey(productId, rotated)];
+    if (!p) return <span className="muted">{pricingBusy ? 'Pricing…' : '—'}</span>;
+    if (p.error || !p.unitSell) return <span className="muted" title={p.error ?? undefined}>n/a</span>;
+    return (
+      <b title={priceQty > 1 && p.totalSell ? `${fmtMoney(p.totalSell)} for ${priceQty} screens` : 'Per screen, before any quote discount'}>
+        {fmtMoney(p.unitSell)}
+      </b>
+    );
+  };
+
+  // One LED option picker (freight, install, warranty, …) — shared by the Freight, Installation and
+  // Extras sections of the new flow. Protective coating is a yes/no; the rest are catalogue pickers.
+  const optionField = (t: (typeof LED_OPTION_TABLES)[number]) => (
+    t.key === 'coatingId' ? (
+      // Protective coating is a yes/no on the screen, defaulted from the client's standing
+      // requirement. It still writes the catalogue FK, so pricing is unchanged.
+      <div key={t.key}>
+        <label title={`${PROTECTIVE_COATING} — priced per m² from the coating catalogue`}>
+          Protective coating
+        </label>
+        <input
+          type="checkbox"
+          checked={selectedGobIncluded || (!selectedIsCob && !!selectedOpts.coatingId)}
+          disabled={selectedIsCob || selectedGobIncluded}
+          onChange={(e) => {
+            const row = protectiveCoatingRow(optionRows.coatingId);
+            setSelectedOpts((p) => ({ ...p, coatingId: e.target.checked && row ? String(row.id) : '' }));
+          }}
+          style={{ width: 'auto' }}
+        />
+        {selectedGobIncluded ? (
+          <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+            Included — this product&apos;s price already includes GOB protective coating.
+          </p>
+        ) : selectedIsCob ? (
+          <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+            Not needed — this is a COB panel, already resin-sealed.
+          </p>
+        ) : (
+          clientWantsCoating && (
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+              This client always wants protective coating.
+            </p>
+          )
+        )}
+      </div>
+    ) : (
+    <div key={t.key}>
+      <label>{t.label}</label>
+      <SearchSelect
+        value={selectedOpts[t.key]}
+        onChange={(v) => setSelectedOpts((p) => ({ ...p, [t.key]: v }))}
+        allowEmpty
+        placeholder={`Select ${t.label.toLowerCase()}…`}
+        options={(optionRows[t.key] ?? []).map((o) => ({ value: o.id, label: o.name ?? o.model ?? '' }))}
+      />
+      {/* Say which freight this client expects, and be explicit when no option matches it —
+          otherwise a preference like "Road" looks as though it was simply ignored. */}
+      {t.key === 'freightOptionId' && preferredFreight?.value && (
+        <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+          Client prefers <b>{preferredFreight.value}</b>
+          {preferredFreight.source === 'tier' ? ' (from client tier)' : ' (set on the client)'}
+          {matchFreightOption(preferredFreight.value, optionRows.freightOptionId)
+            ? '. Pre-selected — change it if this job differs.'
+            : ' — no freight option matches that, so none was pre-selected.'}
+        </p>
+      )}
+    </div>
+    )
+  );
+  const optionFields = (keys: readonly LedOptionKey[]) =>
+    LED_OPTION_TABLES.filter((t) => keys.includes(t.key)).map(optionField);
+
   return (
-    <div>
+    <div onPointerDownCapture={formDirty.markInteraction} onKeyDownCapture={formDirty.markInteraction}>
       {/* V4: editing an existing LED screen — banner + Cancel. */}
       {isEditing && (
         <div className="card" style={{ borderColor: 'var(--accent, #4f46e5)', background: 'var(--accent-bg, rgba(79,70,229,0.06))' }}>
@@ -2226,28 +2673,9 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       )}
       {/* U8: read-only cabinet preview for the option the user clicked "Preview" on. */}
       {preview && <PreviewModal option={preview} onClose={() => setPreview(null)} />}
-      {/* Screen-selection accordion: collapses to a compact summary once a product is selected. */}
-      {!accordionOpen && productId ? (
-        <div className="card">
-          <div className="list-row" style={{ alignItems: 'center' }}>
-            <div>
-              <span className="pill" style={{ marginRight: 6 }}>Selected</span>
-              <b>{selectedModel || `Product ${productId}`}</b>{rotate ? ' (rot)' : ''}{' '}
-              <span className="muted">
-                · {w}×{h}mm
-                {(orientation || selectedRatioLabel) ? ` · ${[orientation, selectedRatioLabel].filter(Boolean).join(' ')}` : ''}
-              </span>
-            </div>
-            <button className="ghost" onClick={() => setAccordionOpen(true)}>Expand / change</button>
-          </div>
-        </div>
-      ) : (
       <div className="card">
-        <div className="list-row" style={{ alignItems: 'center' }}>
-          <h3 style={{ margin: 0 }}>Screen selection</h3>
-          {productId && <button className="ghost" onClick={() => setAccordionOpen(false)}>Collapse</button>}
-        </div>
-        <p className="muted">Enter the full screen details — opening size, orientation and aspect ratio — then the engine ranks every LED product that fits. Pick one to attach components &amp; services below.</p>
+        <h3 style={{ marginTop: 0 }} data-section="Screen details">Screen details</h3>
+        <p className="muted">Start with what the site needs — size, aspect ratio and the questions below. Then freight, metalwork, installation and extras. The screen itself is chosen last.</p>
         <div className="grid3">
           <div><label>Screen name</label><input value={name} onChange={(e) => setName(e.target.value)} /></div>
           <div>
@@ -2260,36 +2688,68 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
             <label style={Number(h) > 0 ? undefined : { color: 'var(--danger, #dc2626)' }}>Height (mm) *</label>
             <input type="number" step="any" min={0} value={h} onChange={(e) => recalcDim('h', e.target.value)} />
           </div>
+          {/* Feedback #15 — no Orientation on LED (LCD only); it follows width vs height. */}
           <div>
-            <label>Orientation</label>
-            <SearchSelect
-              value={orientation}
-              onChange={onOrientationChange}
-              allowEmpty
-              placeholder="Select orientation…"
-              options={[{ value: 'Landscape', label: 'Landscape' }, { value: 'Portrait', label: 'Portrait' }]}
-            />
-          </div>
-          <div>
-            <label>Aspect ratio</label>
+            <label title="Builds within ±3% of this ratio are offered">Required aspect ratio</label>
             <SearchSelect
               value={aspectRatioId}
               onChange={onRatioChange}
               allowEmpty
-              placeholder="Select aspect ratio…"
+              placeholder="Any ratio"
               options={ratios.map((r) => ({ value: r.id, label: r.ratioLabel }))}
             />
+            {currentRatio && (
+              <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+                Current ratio {currentRatio.toFixed(2)}
+                {requiredRatio && (ratioOk
+                  ? <span style={{ color: 'var(--ok, #15803d)' }}> — within ±3% ✓</span>
+                  : <span style={{ color: 'var(--warn, #b45309)' }}> — not within ±3% of {requiredRatio.toFixed(2)}</span>)}
+              </p>
+            )}
+            {ratioSuggestions && !ratioOk && (
+              <p style={{ margin: '4px 0 0', fontSize: 12, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button type="button" className="ghost" style={{ fontSize: 12, padding: '2px 8px' }}
+                  onClick={() => { setW(String(ratioSuggestions.larger.w)); setH(String(ratioSuggestions.larger.h)); }}>
+                  Larger: {ratioSuggestions.larger.w}×{ratioSuggestions.larger.h}
+                </button>
+                <button type="button" className="ghost" style={{ fontSize: 12, padding: '2px 8px' }}
+                  onClick={() => { setW(String(ratioSuggestions.smaller.w)); setH(String(ratioSuggestions.smaller.h)); }}>
+                  Smaller: {ratioSuggestions.smaller.w}×{ratioSuggestions.smaller.h}
+                </button>
+              </p>
+            )}
           </div>
           <div>
-            <label>Allow rotation</label>
+            <label title="Also try the cabinets turned 90° — can give a closer fit to the opening">Allow rotation</label>
             <input type="checkbox" checked={rotate} onChange={(e) => setRotate(e.target.checked)} style={{ width: 'auto' }} />
           </div>
-          {/* Flatness sits with the geometry controls: it is a property of the opening being
-              specified, not of the housing chosen later. */}
+          {/* Feedback #35 — the ONE sun question for this screen, asked before Find best fit so it can
+              steer the selection (Direct → high-brightness rule). Moved up from "Housing & descriptions". */}
           <div>
-            <label title="The opening must be flat — no bow or curvature in the mounting surface">Flatness critical</label>
-            <input type="checkbox" checked={flatnessRequired} onChange={(e) => setFlatnessRequired(e.target.checked)} style={{ width: 'auto' }} />
+            <label title="Sun falling on THIS screen — a shaded wall and a west-facing window in the same job differ">Sun exposure</label>
+            <SearchSelect value={sunExposure} onChange={setSunExposure} allowEmpty placeholder="—"
+              options={[{ value: 'None', label: 'None' }, { value: 'Indirect', label: 'Indirect' }, { value: 'Direct', label: 'Direct (high brightness needed)' }]} />
           </div>
+          {/* Feedback #46 — front / rear service is critical to choosing the right screen. */}
+          <div>
+            <label title="Front service: modules come out from the front (flush to wall). Rear: needs access behind">Service type</label>
+            <SearchSelect value={serviceType} onChange={(v) => setServiceType(v as 'either' | 'front' | 'rear')}
+              options={[{ value: 'either', label: 'Either' }, { value: 'front', label: 'Front' }, { value: 'rear', label: 'Rear' }]} />
+          </div>
+          {/* Feedback #22 / #34 — module type is chosen by hand (GOB is no longer suggested automatically). */}
+          <div>
+            <label title="SMD is the standard LED; GOB adds a protective glue layer; COB is the most robust">Module type</label>
+            <SearchSelect value={moduleType} onChange={(v) => setModuleType(v as 'any' | 'smd' | 'gob' | 'cob')}
+              options={[{ value: 'any', label: 'Any' }, { value: 'smd', label: 'Standard (SMD)' }, { value: 'gob', label: 'GOB' }, { value: 'cob', label: 'COB' }]} />
+          </div>
+          {/* Feedback #26 / #50 — can the screen include cut cabinets? */}
+          <div>
+            <label title="Allow builds that use part-size (cut) cabinets to hit the exact size">Cut cabinets</label>
+            <SearchSelect value={allowCut ? 'allow' : 'exclude'} onChange={(v) => setAllowCut(v !== 'exclude')}
+              options={[{ value: 'allow', label: 'Allow' }, { value: 'exclude', label: 'Exclude (whole cabinets only)' }]} />
+          </div>
+          {/* Feedback #17 — "Flatness critical" removed from the form (Seen doesn't use it). The flag only
+              fed the PM hand-off; a screen that already has it keeps its stored value on save. */}
           {/* AA2 per-job override. Shown ONLY when the client actually restricts ratios — otherwise
               it is a control with nothing to switch off. The client record is left untouched: this
               waives the filter for this search, and the screen still raises the advisory
@@ -2314,7 +2774,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           )}
         </div>
         <p className="muted" style={{ marginTop: 4 }}>
-          Pick orientation + an aspect ratio and one dimension auto-fills the other (still editable).
+          Enter the measured opening. A required aspect ratio (16:9 landscape, 9:16 portrait) limits the options to builds within ±3% of it.
         </p>
         {/* LED Selection Tree: Guided Product Intake Questionnaire */}
         <div style={{ marginTop: 16, border: '1px solid var(--border, #e2e8f0)', borderRadius: 8, padding: 14, background: 'var(--bg-subtle, rgba(0,0,0,0.02))' }}>
@@ -2386,21 +2846,6 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
               {/* Indoor Questions */}
               {intake.environment === 'Indoor' && (
                 <div className="grid3" style={{ gap: '10px 14px' }}>
-                  <div>
-                    <label style={{ fontSize: 12 }}>Priority / Budget Tier</label>
-                    <SearchSelect
-                      value={intake.priority || 'Value'}
-                      onChange={(v) => setIntake((p) => ({ ...p, priority: v as any }))}
-                      options={[
-                        { value: 'Value', label: 'Value (Budget-conscious)' },
-                        { value: 'Quality', label: 'Quality (High reliability)' },
-                        { value: 'High End', label: 'High End (Flagship)' },
-                        { value: 'Performance', label: 'Performance' },
-                        { value: 'Best Value', label: 'Best Value' },
-                      ]}
-                    />
-                  </div>
-
                   <div>
                     <label style={{ fontSize: 12 }}>Intended Use</label>
                     <SearchSelect
@@ -2494,8 +2939,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                           value={intake.canSetBack || 'No'}
                           onChange={(v) => setIntake((p) => ({ ...p, canSetBack: v as any }))}
                           options={[
-                            { value: 'No', label: 'No (&lt;500mm, tight window cavity)' },
-                            { value: 'Yes', label: 'Yes (&gt;500mm, accessible)' },
+                            { value: 'No', label: 'No (<500mm, tight window cavity)' },
+                            { value: 'Yes', label: 'Yes (>500mm, accessible)' },
                           ]}
                         />
                       </div>
@@ -2512,17 +2957,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                         />
                       </div>
 
-                      <div>
-                        <label style={{ fontSize: 12 }}>Direct Sunlight onto Screen?</label>
-                        <SearchSelect
-                          value={intake.directSunlight || 'No'}
-                          onChange={(v) => setIntake((p) => ({ ...p, directSunlight: v as any }))}
-                          options={[
-                            { value: 'No', label: 'No' },
-                            { value: 'Yes', label: 'Yes (High brightness needed)' },
-                          ]}
-                        />
-                      </div>
+                      {/* Feedback #35 — "Direct Sunlight onto Screen?" is answered by the screen's
+                          Sun exposure field (above, next to the size) instead of being asked twice. */}
                     </>
                   )}
 
@@ -2555,18 +2991,6 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
               {/* Outdoor Questions */}
               {intake.environment === 'Outdoor' && (
                 <div className="grid3" style={{ gap: '10px 14px' }}>
-                  <div>
-                    <label style={{ fontSize: 12 }}>Priority / Budget Tier</label>
-                    <SearchSelect
-                      value={intake.priority || 'Value'}
-                      onChange={(v) => setIntake((p) => ({ ...p, priority: v as any }))}
-                      options={[
-                        { value: 'Value', label: 'Value (Budget-conscious)' },
-                        { value: 'Quality', label: 'Quality (High reliability)' },
-                      ]}
-                    />
-                  </div>
-
                   <div>
                     <label style={{ fontSize: 12 }}>Outdoor Location &amp; Service</label>
                     <SearchSelect
@@ -2709,7 +3133,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
 
             {treeConstraints?.gobRequired && (
               <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--ok, #15803d)', fontWeight: 600 }}>
-                🛡️ GOB (Glass-on-Board) surface protection is automatically flagged for this configuration.
+                🛡️ Your answers suggest GOB (Glass-on-Board) protection — set Module type to GOB if it is needed.
               </p>
             )}
 
@@ -2740,7 +3164,193 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           </div>
         )}
 
-        {err && <div className="error" style={{ marginTop: 12 }}>{err}</div>}
+      </div>
+      {/* New flow (SOP V9) — every requirement first, section by section; the screen is chosen last. */}
+      <div className="card">
+        <h3 style={{ marginTop: 0 }} data-section="Freight">Freight</h3>
+        <div className="grid3">{optionFields(FREIGHT_KEYS)}</div>
+        <h4 style={{ margin: '16px 0 4px' }} data-section="Metalwork">Metalwork</h4>
+        <MetalworkFields
+          frameId={selectedOpts.frameId} trimId={selectedOpts.trimId} backCover={backCover}
+          frames={optionRows.frameId ?? []} trims={optionRows.trimId ?? []}
+          onFrame={(v) => setSelectedOpts((p) => ({ ...p, frameId: v }))}
+          onTrim={(v) => setSelectedOpts((p) => ({ ...p, trimId: v }))}
+          onBackCover={setBackCover}
+        />
+        <h4 style={{ margin: '16px 0 4px' }} data-section="Installation">Installation</h4>
+        <div className="grid3">
+          {optionFields(INSTALL_KEYS)}
+          {/* Install labour hours. The computed estimate is used unless a number is typed here — it
+              drives the "Install, labour & freight" line, so it is set beside the install pickers. */}
+          <div>
+            <label>Install labour (hours)</label>
+            <input
+              type="number"
+              min={0}
+              step="0.5"
+              value={labourHoursOverride}
+              onChange={(e) => { setLabourHoursOverride(e.target.value); setHoursMode('manual'); }}
+              placeholder="auto"
+            />
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+              {hoursMode === 'manual' ? (
+                <>
+                  Set manually.{' '}
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => { setHoursMode('auto'); setLabourHoursOverride(computedHours); }}
+                    style={{ padding: 0, fontSize: 12, color: 'var(--accent)' }}
+                  >
+                    Reset to estimate
+                  </button>
+                </>
+              ) : computedHours ? (
+                'Estimated from size, cabinets, frame and hanging — edit to override.'
+              ) : (
+                'Leave blank to estimate from size, cabinets, frame and hanging.'
+              )}
+            </p>
+          </div>
+        </div>
+        <h4 style={{ margin: '16px 0 4px' }} data-section="Extras">Extras</h4>
+        <p className="muted" style={{ marginTop: 0 }}>
+          Controller, media player and peripherals — add as many as needed; each is priced with the screen.
+          The controller is picked automatically from the pixel count when you choose the screen; change or
+          remove it here if you need something else.
+        </p>
+        {/* Over-capacity builds get no automatic pick — say why, and what is needed instead. */}
+        {controllerNote && (
+          <p
+            className="muted"
+            style={{ marginTop: 0, padding: '6px 10px', borderRadius: 6, border: '1px solid #f59e0b', background: 'rgba(245,158,11,0.10)', color: '#f59e0b' }}
+          >
+            ⚠ {controllerNote}
+          </p>
+        )}
+        <div className="grid3">
+          <div>
+            <label>Type</label>
+            <SearchSelect
+              value={draftType}
+              onChange={(v) => { setDraftType(v as LedComponentType); setDraftItem(''); }}
+              options={LED_COMPONENT_TABLES.map((t) => ({ value: t.componentType, label: t.label }))}
+            />
+          </div>
+          <div>
+            <label>Item</label>
+            <SearchSelect
+              value={draftItem}
+              onChange={setDraftItem}
+              allowEmpty
+              placeholder="Search items…"
+              options={(componentRows[draftType] ?? []).map((o) => ({ value: o.id, label: o.model ?? o.name ?? '' }))}
+            />
+          </div>
+          <div>
+            <label>Qty</label>
+            <input type="number" min={1} value={draftQty} onChange={(e) => setDraftQty(e.target.value)} />
+          </div>
+        </div>
+        <div className="step-actions">
+          <button className="ghost" onClick={addComponent} disabled={!draftItem}>+ Add component</button>
+        </div>
+        {components.length > 0 && (
+          <div style={{ marginTop: 8 }}>
+            {components.map((c, i) => {
+              const def = LED_COMPONENT_TABLES.find((t) => t.componentType === c.componentType)!;
+              const item = (componentRows[c.componentType] ?? []).find((o) => o.id === c.itemId);
+              return (
+                <div className="list-row" key={i}>
+                  <span>
+                    <span className="pill" style={{ marginRight: 6 }}>{def.label}</span>
+                    {item?.model ?? item?.name ?? c.itemId} <span className="muted">× {c.qty}</span>
+                  </span>
+                  <button className="danger" onClick={() => removeComponent(i)}>Remove</button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* One controller for every unit of this row. Only meaningful at qty > 1, which is why the
+            hint spells out what it will charge. */}
+        <div className="grid3">
+          <div>
+            <label title="Charge the controller once for this row instead of once per screen">
+              Shared controller
+            </label>
+            <input
+              type="checkbox"
+              checked={sharedController}
+              onChange={(e) => setSharedController(e.target.checked)}
+              style={{ width: 'auto' }}
+            />
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+              {sharedController
+                ? 'One controller drives all screens on this row — charged once.'
+                : 'Each screen on this row gets its own controller.'}
+            </p>
+          </div>
+        </div>
+        <div className="grid3">{optionFields(EXTRAS_KEYS)}</div>
+        <h4 style={{ margin: '14px 0 4px' }} data-section="Housing & descriptions">Housing &amp; descriptions</h4>
+        <div className="grid3">
+          <div>
+            <label>Recess depth (mm)</label>
+            <input type="number" min={0} value={recessDepthMm} onChange={(e) => setRecessDepthMm(e.target.value)} placeholder="optional" />
+          </div>
+          <div>
+            <label title="What THIS screen mounts to — drives the fixing method">Wall substrate</label>
+            <input value={wallSubstrate} onChange={(e) => setWallSubstrate(e.target.value)} placeholder="e.g. plasterboard, brick, concrete" />
+          </div>
+          <div>
+            <label title="Where THIS screen's controller / media player lives">Controller / media-player location</label>
+            <input value={controllerLocation} onChange={(e) => setControllerLocation(e.target.value)} placeholder="e.g. comms room, behind screen" />
+          </div>
+          <SpaceAirsideFields
+            spaceAll={spaceAroundScreenMm} setSpaceAll={setSpaceAroundScreenMm}
+            sides={spaceSides} setSides={setSpaceSides}
+            airsideLandside={airsideLandside} setAirsideLandside={setAirsideLandside}
+          />
+          <div>
+            <label title="Media players shared across screens — e.g. 1 player per 4 screens">Shared-device ratio (players)</label>
+            <input type="number" min={0} value={sharedDevicePlayers} onChange={(e) => setSharedDevicePlayers(e.target.value)} placeholder="e.g. 1" />
+          </div>
+          <div>
+            <label title="… the number of screens that share those players">… per (screens)</label>
+            <input type="number" min={0} value={sharedDeviceScreens} onChange={(e) => setSharedDeviceScreens(e.target.value)} placeholder="e.g. 4" />
+          </div>
+          <div>
+            <label>Frame / housing description</label>
+            <input value={frameNote} onChange={(e) => setFrameNote(e.target.value)} placeholder="optional" />
+          </div>
+          <div>
+            <label title="Extra text added to the end of this screen's service line on the proposal">Service description suffix</label>
+            <input value={serviceDescriptionSuffix} onChange={(e) => setServiceDescriptionSuffix(e.target.value)} placeholder="optional" />
+          </div>
+        </div>
+
+      </div>
+      <div className="card">
+        <div className="list-row" style={{ alignItems: 'center' }}>
+          <h3 style={{ margin: 0 }} data-section="Choose the screen">Choose the screen</h3>
+          {productId && accordionOpen && <button className="ghost" onClick={() => setAccordionOpen(false)}>Collapse</button>}
+        </div>
+        <p className="muted">Find the LED products that fit everything above, then pick one. Each shows its installed price per screen — with the freight, metalwork, installation and extras chosen above (before any quote discount).</p>
+        {!accordionOpen && productId ? (
+          <div className="list-row" style={{ alignItems: 'center' }}>
+            <div>
+              <span className="pill" style={{ marginRight: 6 }}>Selected</span>
+              <b>{selectedModel || `Product ${productId}`}</b>{rotate ? ' (rot)' : ''}{' '}
+              <span className="muted">
+                · {w}×{h}mm
+                {(ledOrientation || selectedRatioLabel) ? ` · ${[ledOrientation, selectedRatioLabel].filter(Boolean).join(' ')}` : ''}
+              </span>
+            </div>
+            <button className="ghost" onClick={() => setAccordionOpen(true)}>Change screen</button>
+          </div>
+        ) : (<>
         <div className="step-actions">
           <button
             className={activeView === 'bestfit' ? 'primary' : ''}
@@ -2939,10 +3549,11 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                           </td>
                         </tr>
                         <tr><td className="muted">Tolerance</td><td>{toleranceLabel(t)}</td></tr>
+                        <tr><td className="muted">Installed price</td><td>{installedPrice(t.productId, t.rotated)}</td></tr>
                         <tr><td className="muted">Supply sell</td><td>${t.supplySellAud}</td></tr>
                         {getRole() === 'admin' && (
                           <>
-                            <tr><td className="muted">Supply cost</td><td>{t.supplyCostAud ? `$${t.supplyCostAud}` : '—'}</td></tr>
+                            <tr><td className="muted">Supply cost</td><td>{t.supplyCostAud ? `$${dollars(t.supplyCostAud)}` : '—'}</td></tr>
                             <tr><td className="muted">Margin</td><td>{t.margin ? `${(Number(t.margin) * 100).toFixed(1)}%` : '—'}</td></tr>
                           </>
                         )}
@@ -2963,7 +3574,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         const CONFIG_CAP = 50;
         const banded = withinBand(options, selectedBand);
         const q = configSearch.trim().toLowerCase();
-        const searched = q ? banded.filter((o) => configSearchText(o).includes(q)) : banded;
+        const searched = q ? banded.filter((o) => configMatches(o, q)) : banded;
         const shownOptions = sortConfigs(searched, sortKey, sortDir);
         const capped = shownOptions.slice(0, CONFIG_CAP);
         return (
@@ -2989,7 +3600,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                 type="text"
                 value={configSearch}
                 onChange={(e) => setConfigSearch(e.target.value)}
-                placeholder="Search configurations…"
+                placeholder="Search — model, maker, pitch (1.8), size, ratio…"
                 style={{ width: '100%', maxWidth: 360 }}
                 aria-label="Search configurations"
               />
@@ -3013,6 +3624,9 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                       Product{sortKey === 'model' ? (sortDir === 'asc' ? ' ▲' : ' ▼') : ''}
                     </th>
                     <th style={{ whiteSpace: 'nowrap' }}>Action</th>
+                    <th className="cell-num" style={{ whiteSpace: 'nowrap' }} title="Per screen, with the freight, metalwork, installation and extras chosen above — before any quote discount">
+                      Installed price
+                    </th>
                     {CONFIG_COLUMNS.filter((c) => c.key !== 'model').map((c) => (
                       <th
                         key={c.key}
@@ -3107,6 +3721,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                           👁 Preview
                         </button>
                       </td>
+                      <td className="cell-num" style={{ whiteSpace: 'nowrap' }}>{installedPrice(o.productId, o.rotated)}</td>
                       <td>{o.manufacturerName ?? '—'}</td>
                       <td className="cell-num">{o.modelPriority}</td>
                       <td className="cell-num">{o.pixelPitchMm != null ? o.pixelPitchMm : '—'}</td>
@@ -3147,242 +3762,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         </div>
         );
       })()}
-      </div>
-      )}
-
-      {/* Merged details form — only once a product is selected via the accordion. */}
-      {productId && (
-      <div className="card">
-        <h3 style={{ marginTop: 0 }}>Screen details</h3>
-        <p className="muted">
-          Components and options &amp; services for <b>{selectedModel || `product ${productId}`}</b>
-          {rotate ? ' (rotated)' : ''} · {w}×{h}mm{(orientation || selectedRatioLabel) ? ` · ${[orientation, selectedRatioLabel].filter(Boolean).join(' ')}` : ''}.
-          Panel &amp; geometry are set above; edit them via <b>Expand / change</b>. All sent in one go when you add the screen.
-        </p>
-
-        <h4 style={{ margin: '16px 0 4px' }}>Components</h4>
-        <p className="muted" style={{ marginTop: 0 }}>
-          Attach controllers, mediaplayers and peripherals — add as many as needed; each is priced with the screen.
-          The controller is chosen automatically from the build's pixel count when you select a product; change or
-          remove it here if you need something else.
-        </p>
-        {/* Over-capacity builds get no automatic pick — say why, and what is needed instead. */}
-        {controllerNote && (
-          <p
-            className="muted"
-            style={{ marginTop: 0, padding: '6px 10px', borderRadius: 6, border: '1px solid #f59e0b', background: 'rgba(245,158,11,0.10)', color: '#f59e0b' }}
-          >
-            ⚠ {controllerNote}
-          </p>
-        )}
-        <div className="grid3">
-          <div>
-            <label>Type</label>
-            <SearchSelect
-              value={draftType}
-              onChange={(v) => { setDraftType(v as LedComponentType); setDraftItem(''); }}
-              options={LED_COMPONENT_TABLES.map((t) => ({ value: t.componentType, label: t.label }))}
-            />
-          </div>
-          <div>
-            <label>Item</label>
-            <SearchSelect
-              value={draftItem}
-              onChange={setDraftItem}
-              allowEmpty
-              placeholder="Search items…"
-              options={(componentRows[draftType] ?? []).map((o) => ({ value: o.id, label: o.model ?? o.name ?? '' }))}
-            />
-          </div>
-          <div>
-            <label>Qty</label>
-            <input type="number" min={1} value={draftQty} onChange={(e) => setDraftQty(e.target.value)} />
-          </div>
-        </div>
-        <div className="step-actions">
-          <button className="ghost" onClick={addComponent} disabled={!draftItem}>+ Add component</button>
-        </div>
-        {components.length > 0 && (
-          <div style={{ marginTop: 8 }}>
-            {components.map((c, i) => {
-              const def = LED_COMPONENT_TABLES.find((t) => t.componentType === c.componentType)!;
-              const item = (componentRows[c.componentType] ?? []).find((o) => o.id === c.itemId);
-              return (
-                <div className="list-row" key={i}>
-                  <span>
-                    <span className="pill" style={{ marginRight: 6 }}>{def.label}</span>
-                    {item?.model ?? item?.name ?? c.itemId} <span className="muted">× {c.qty}</span>
-                  </span>
-                  <button className="danger" onClick={() => removeComponent(i)}>Remove</button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* One controller for every unit of this row. Only meaningful at qty > 1, which is why the
-            hint spells out what it will charge. */}
-        <div className="grid3">
-          <div>
-            <label title="Charge the controller once for this row instead of once per screen">
-              Shared controller
-            </label>
-            <input
-              type="checkbox"
-              checked={sharedController}
-              onChange={(e) => setSharedController(e.target.checked)}
-              style={{ width: 'auto' }}
-            />
-            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-              {sharedController
-                ? 'One controller drives all screens on this row — charged once.'
-                : 'Each screen on this row gets its own controller.'}
-            </p>
-          </div>
-        </div>
-        <h4 style={{ margin: '16px 0 4px' }}>Options &amp; services</h4>
-        <p className="muted" style={{ marginTop: 0 }}>
-          Frame, trim, install, freight, warranty and more — all optional; each is priced with the screen.
-          {selectedOpts.gobId && ' GOB is set in the Environment & suitability section above.'}
-        </p>
-        <div className="grid3">
-          {/* GOB is its own up-front control in the first section (single source: selectedOpts.gobId). */}
-          {LED_OPTION_TABLES.filter((t) => t.key !== 'gobId').map((t) => (
-            t.key === 'coatingId' ? (
-              // Protective coating is a yes/no on the screen, defaulted from the client's standing
-              // requirement. It still writes the catalogue FK, so pricing is unchanged.
-              <div key={t.key}>
-                <label title={`${PROTECTIVE_COATING} — priced per m² from the coating catalogue`}>
-                  Protective coating
-                </label>
-                <input
-                  type="checkbox"
-                  checked={selectedGobIncluded || (!selectedIsCob && !!selectedOpts.coatingId)}
-                  disabled={selectedIsCob || selectedGobIncluded}
-                  onChange={(e) => {
-                    const row = protectiveCoatingRow(optionRows.coatingId);
-                    setSelectedOpts((p) => ({ ...p, coatingId: e.target.checked && row ? String(row.id) : '' }));
-                  }}
-                  style={{ width: 'auto' }}
-                />
-                {selectedGobIncluded ? (
-                  <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-                    Included — this product&apos;s price already includes GOB protective coating.
-                  </p>
-                ) : selectedIsCob ? (
-                  <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-                    Not needed — this is a COB panel, already resin-sealed.
-                  </p>
-                ) : (
-                  clientWantsCoating && (
-                    <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-                      This client always wants protective coating.
-                    </p>
-                  )
-                )}
-              </div>
-            ) : (
-            <div key={t.key}>
-              <label>{t.label}</label>
-              <SearchSelect
-                value={selectedOpts[t.key]}
-                onChange={(v) => setSelectedOpts((p) => ({ ...p, [t.key]: v }))}
-                allowEmpty
-                placeholder={`Select ${t.label.toLowerCase()}…`}
-                options={(optionRows[t.key] ?? []).map((o) => ({ value: o.id, label: o.name ?? o.model ?? '' }))}
-              />
-              {/* Say which freight this client expects, and be explicit when no option matches it —
-                  otherwise a preference like "Road" looks as though it was simply ignored. */}
-              {t.key === 'freightOptionId' && preferredFreight?.value && (
-                <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-                  Client prefers <b>{preferredFreight.value}</b>
-                  {preferredFreight.source === 'tier' ? ' (from client tier)' : ' (set on the client)'}
-                  {matchFreightOption(preferredFreight.value, optionRows.freightOptionId)
-                    ? '. Pre-selected — change it if this job differs.'
-                    : ' — no freight option matches that, so none was pre-selected.'}
-                </p>
-              )}
-            </div>
-            )
-          ))}
-          {/* Install labour hours. The computed estimate is used unless a number is typed here — it
-              drives the "Install, labour & freight" line, so it is set beside the install pickers. */}
-          <div>
-            <label>Install labour (hours)</label>
-            <input
-              type="number"
-              min={0}
-              step="0.5"
-              value={labourHoursOverride}
-              onChange={(e) => { setLabourHoursOverride(e.target.value); setHoursMode('manual'); }}
-              placeholder="auto"
-            />
-            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-              {hoursMode === 'manual' ? (
-                <>
-                  Set manually.{' '}
-                  <button
-                    type="button"
-                    className="ghost"
-                    onClick={() => { setHoursMode('auto'); setLabourHoursOverride(computedHours); }}
-                    style={{ padding: 0, fontSize: 12, color: 'var(--accent)' }}
-                  >
-                    Reset to estimate
-                  </button>
-                </>
-              ) : computedHours ? (
-                'Estimated from size, cabinets, frame and hanging — edit to override.'
-              ) : (
-                'Leave blank to estimate from size, cabinets, frame and hanging.'
-              )}
-            </p>
-          </div>
-        </div>
-        <h4 style={{ margin: '14px 0 4px' }}>Housing &amp; descriptions</h4>
-        <div className="grid3">
-          <div>
-            <label>Back cover</label>
-            <input type="checkbox" checked={backCover} onChange={(e) => setBackCover(e.target.checked)} style={{ width: 'auto' }} />
-          </div>
-          <div>
-            <label>Recess depth (mm)</label>
-            <input type="number" min={0} value={recessDepthMm} onChange={(e) => setRecessDepthMm(e.target.value)} placeholder="optional" />
-          </div>
-          <div>
-            <label title="Sun falling on THIS screen — a shaded wall and a west-facing window in the same job differ">Sun exposure</label>
-            <SearchSelect value={sunExposure} onChange={setSunExposure} allowEmpty placeholder="—"
-              options={[{ value: 'None', label: 'None' }, { value: 'Indirect', label: 'Indirect' }, { value: 'Direct', label: 'Direct' }]} />
-          </div>
-          <div>
-            <label title="What THIS screen mounts to — drives the fixing method">Wall substrate</label>
-            <input value={wallSubstrate} onChange={(e) => setWallSubstrate(e.target.value)} placeholder="e.g. plasterboard, brick, concrete" />
-          </div>
-          <div>
-            <label title="Where THIS screen's controller / media player lives">Controller / media-player location</label>
-            <input value={controllerLocation} onChange={(e) => setControllerLocation(e.target.value)} placeholder="e.g. comms room, behind screen" />
-          </div>
-          <div>
-            <label title="Clearance around THIS screen — determines whether an articulated bracket is needed">Space around screen (mm)</label>
-            <input type="number" min={0} value={spaceAroundScreenMm} onChange={(e) => setSpaceAroundScreenMm(e.target.value)} placeholder="e.g. 50" />
-          </div>
-          <div>
-            <label>Shared-device ratio (players)</label>
-            <input type="number" min={0} value={sharedDevicePlayers} onChange={(e) => setSharedDevicePlayers(e.target.value)} placeholder="e.g. 1" />
-          </div>
-          <div>
-            <label>… per (screens)</label>
-            <input type="number" min={0} value={sharedDeviceScreens} onChange={(e) => setSharedDeviceScreens(e.target.value)} placeholder="e.g. 4" />
-          </div>
-          <div>
-            <label>Frame / housing description</label>
-            <input value={frameNote} onChange={(e) => setFrameNote(e.target.value)} placeholder="optional" />
-          </div>
-          <div>
-            <label>Service description suffix</label>
-            <input value={serviceDescriptionSuffix} onChange={(e) => setServiceDescriptionSuffix(e.target.value)} placeholder="optional" />
-          </div>
-        </div>
-
+        </>)}
         {err && <div className="error" style={{ marginTop: 8 }}>{err}</div>}
         {!canAddSpecific && (
           <p className="muted" style={{ marginTop: 12 }}>
@@ -3391,12 +3771,12 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         )}
         <p className="muted" style={{ marginTop: 12 }}>
           {isEditing
-            ? 'Saves all changes (panel, geometry, components, options & services) to this screen and re-prices it.'
-            : 'Adds the LED screen with the panel, geometry, components and the options & services above — all in one. You can still tweak options later in the per-screen editor.'}
+            ? 'Saves all changes (screen, freight, metalwork, installation and extras) to this screen and re-prices it.'
+            : 'Adds the chosen screen with everything above — all in one. You can still change options later in the per-screen editor.'}
         </p>
         <div className="step-actions">
           <button className="primary" onClick={() => addScreen()} disabled={busy || !canAddSpecific}>
-            {busy ? (isEditing ? 'Saving…' : 'Pricing…') : isEditing ? 'Save changes' : '+ Add screen'}
+            {busy ? (isEditing ? 'Saving…' : 'Pricing…') : isEditing ? 'Save changes' : 'Add LED screen to quote'}
           </button>
           {/* Save a half-built screen. Only offered while ADDING — an existing screen already has
               "Save changes", which writes to the quote itself. */}
@@ -3420,7 +3800,6 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           )}
         </div>
       </div>
-      )}
     </div>
   );
 }
@@ -3508,6 +3887,8 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   const [wallSubstrate, setWallSubstrate] = useState(editScreen?.wallSubstrate ?? '');
   const [controllerLocation, setControllerLocation] = useState(editScreen?.controllerLocation ?? '');
   const [spaceAroundScreenMm, setSpaceAroundScreenMm] = useState(editScreen?.spaceAroundScreenMm != null ? String(editScreen.spaceAroundScreenMm) : '');
+  const [spaceSides, setSpaceSides] = useState<SpaceSides>(() => initSpaceSides(editScreen)); // #37
+  const [airsideLandside, setAirsideLandside] = useState(editScreen?.airsideLandside ?? ''); // #6
   const [sharedDevicePlayers, setSharedDevicePlayers] = useState(editScreen?.sharedDevicePlayers != null ? String(editScreen.sharedDevicePlayers) : '');
   const [sharedDeviceScreens, setSharedDeviceScreens] = useState(editScreen?.sharedDeviceScreens != null ? String(editScreen.sharedDeviceScreens) : '');
   // AA3a — site/requirement fields feeding the LCD selection rules.
@@ -3711,14 +4092,38 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   const chosenDisplayId = lines.find((l) => l.itemType === 'display' && l.displayId)?.displayId;
   const chosenDisplayRow = chosenDisplayId ? catalog.find((x) => x.id === chosenDisplayId) : undefined;
   const chosenDisplayBrand = chosenDisplayRow ? displayBrandOf(chosenDisplayRow) : null;
-  // Mirrors LedAddForm: an unsaved display selection is losable work on a type switch.
+  // Feedback #41 / #58 — unsaved work on this form (mirrors LedAddForm): a display chosen but not
+  // added, or any field changed since the user started editing.
+  const unsaved = useUnsavedGuard();
+  const formDirty = useFormDirty({
+    lines, screenName, orientation, recessDepthMm, sunExposure, wallSubstrate, controllerLocation,
+    spaceAroundScreenMm, spaceSides, airsideLandside, sharedDevicePlayers, sharedDeviceScreens, requiresAndroid, maxDepthMm, needsPc,
+    needsHardDrive, brightnessNits, dutyCycle, preferredBrand, serviceHoursId, warrantyId, installMethodId,
+  });
+  const isDirty = (!editScreen && !!chosenDisplayId) || formDirty.dirty;
   useEffect(() => {
-    onDirtyChange?.(!!chosenDisplayId && !editScreen);
-    return () => onDirtyChange?.(false);
-  }, [chosenDisplayId, editScreen, onDirtyChange]);
+    onDirtyChange?.(isDirty);
+    unsaved.setDirty(isDirty);
+  }, [isDirty, onDirtyChange, unsaved.setDirty]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => {
+    onDirtyChange?.(false);
+    unsaved.setDirty(false);
+    unsaved.registerSave(null);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const [saveErr, setSaveErr] = useState<string | null>(null);
+  useEffect(() => {
+    unsaved.registerSave(async () => {
+      if (lines.length === 0) {
+        setSaveErr('Add at least one item (a display) before saving this screen.');
+        return false;
+      }
+      return save();
+    });
+  });
 
-  const save = async () => {
+  const save = async (): Promise<boolean> => {
     setBusy(true);
+    setSaveErr(null);
     try {
       const items = lines.map((l) => ({
         itemType: l.itemType,
@@ -3736,7 +4141,7 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         ...(sunExposure ? { sunExposure } : {}),
         ...(wallSubstrate.trim() ? { wallSubstrate: wallSubstrate.trim() } : {}),
         ...(controllerLocation.trim() ? { controllerLocation: controllerLocation.trim() } : {}),
-        ...(spaceAroundScreenMm.trim() !== '' ? { spaceAroundScreenMm: Number(spaceAroundScreenMm) } : {}),
+        ...siteBody(spaceAroundScreenMm, spaceSides, airsideLandside), // #6, #37
         ...(sharedDevicePlayers.trim() !== '' ? { sharedDevicePlayers: Number(sharedDevicePlayers) } : {}),
         ...(sharedDeviceScreens.trim() !== '' ? { sharedDeviceScreens: Number(sharedDeviceScreens) } : {}),
         // AA3a — site/requirement fields (rules; checkboxes always sent, depth only when set).
@@ -3757,9 +4162,10 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       if (isEditing && editScreen) {
         // V4 full re-edit — PUT replaces fields + items and re-prices.
         await api(`/quotes/${quote.id}/lcd-screens/${editScreen.id}`, { method: 'PUT', body: JSON.stringify(body) });
+        formDirty.reset();
         await onChange();
         onCancelEdit?.();
-        return;
+        return true;
       }
       await api(`/quotes/${quote.id}/lcd-screens`, { method: 'POST', body: JSON.stringify(body) });
       setLines(lcdDefaultLines(catalog)); // next screen starts with the default media player again
@@ -3772,14 +4178,20 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       setBrightnessNits('');
       setDutyCycle('');
       setPreferredBrand('');
+      formDirty.reset();
       await onChange();
+      return true;
+    } catch (e) {
+      // Before this, a failed save threw out of the click handler and nothing was shown.
+      setSaveErr(e instanceof Error ? e.message : 'Save failed');
+      return false;
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div>
+    <div onPointerDownCapture={formDirty.markInteraction} onKeyDownCapture={formDirty.markInteraction}>
       {isEditing && (
         <div className="card" style={{ borderColor: 'var(--accent, #4f46e5)', background: 'var(--accent-bg, rgba(79,70,229,0.06))' }}>
           <div className="list-row" style={{ alignItems: 'center' }}>
@@ -3829,21 +4241,22 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
             <label title="Where THIS screen's controller / media player lives">Controller / media-player location</label>
             <input value={controllerLocation} onChange={(e) => setControllerLocation(e.target.value)} placeholder="e.g. comms room, behind screen" />
           </div>
+          <SpaceAirsideFields
+            spaceAll={spaceAroundScreenMm} setSpaceAll={setSpaceAroundScreenMm}
+            sides={spaceSides} setSides={setSpaceSides}
+            airsideLandside={airsideLandside} setAirsideLandside={setAirsideLandside}
+          />
           <div>
-            <label title="Clearance around THIS screen — determines whether an articulated bracket is needed">Space around screen (mm)</label>
-            <input type="number" min={0} value={spaceAroundScreenMm} onChange={(e) => setSpaceAroundScreenMm(e.target.value)} placeholder="e.g. 50" />
-          </div>
-          <div>
-            <label>Shared-device ratio (players)</label>
+            <label title="Media players shared across screens — e.g. 1 player per 4 screens">Shared-device ratio (players)</label>
             <input type="number" min={0} value={sharedDevicePlayers} onChange={(e) => setSharedDevicePlayers(e.target.value)} placeholder="e.g. 1" />
           </div>
           <div>
-            <label>… per (screens)</label>
+            <label title="… the number of screens that share those players">… per (screens)</label>
             <input type="number" min={0} value={sharedDeviceScreens} onChange={(e) => setSharedDeviceScreens(e.target.value)} placeholder="e.g. 4" />
           </div>
         </div>
         {/* AA3a + intake-v2 — site requirements, brand preference, and display specs. */}
-        <h4 style={{ marginBottom: 6 }}>Site requirements &amp; display preferences</h4>
+        <h4 style={{ marginBottom: 6 }} data-section="Site requirements & display preferences">Site requirements &amp; display preferences</h4>
         <div className="grid3">
           <div>
             <label>Max mounting depth (mm)</label>
@@ -3913,8 +4326,17 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       <div className="card">
         <div className="list-row" style={{ alignItems: 'flex-end', gap: 12, flexWrap: 'wrap' }}>
           <div style={{ maxWidth: 180 }}>
+            {/* Feedback #52 — a drop-down of the display sizes actually in the catalogue. */}
             <label>Target size (in)</label>
-            <input type="number" min={0} value={targetSizeIn} onChange={(e) => setTargetSizeIn(e.target.value)} placeholder="optional" />
+            <SearchSelect
+              value={targetSizeIn}
+              onChange={setTargetSizeIn}
+              allowEmpty
+              placeholder="Any size"
+              options={[...new Set(catalog.map((c) => Number(c.sizeInch)).filter((n) => n > 0))]
+                .sort((a, b) => a - b)
+                .map((n) => ({ value: String(n), label: `${n}"` }))}
+            />
           </div>
           <div style={{ maxWidth: 200 }}>
             <label title="Options are compared within one kind of display. Standard follows the sun exposure above (indoor / high-bright / outdoor).">Display type</label>
@@ -3977,10 +4399,10 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                     <tbody>
                       <tr><td className="muted">Brand</td><td>{t.brand ?? '—'}</td></tr>
                       <tr><td className="muted">Size (in)</td><td>{t.sizeIn != null ? t.sizeIn : '—'}</td></tr>
-                      <tr><td className="muted">Sell</td><td>${Number(t.sellAud).toLocaleString()}</td></tr>
+                      <tr><td className="muted">Sell</td><td>${dollars(t.sellAud)}</td></tr>
                       {isAdmin && (
                         <>
-                          <tr><td className="muted">Cost</td><td>{t.costAud ? `$${Number(t.costAud).toLocaleString()}` : '—'}</td></tr>
+                          <tr><td className="muted">Cost</td><td>{t.costAud ? `$${dollars(t.costAud)}` : '—'}</td></tr>
                           <tr><td className="muted">Margin</td><td>{t.margin ? `${(Number(t.margin) * 100).toFixed(1)}%` : '—'}</td></tr>
                         </>
                       )}
@@ -4005,14 +4427,14 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           <div className="card" key={def.key}>
             <h3 style={{ marginTop: 0, display: 'flex', justifyContent: 'space-between' }}>
               <span>{def.title}</span>
-              <span className="muted">{quote.currency?.code} {subtotal.toLocaleString()}</span>
+              <span className="muted">{quote.currency?.code} {dollars(subtotal)}</span>
             </h3>
             <div className="grid3">
               <div style={{ gridColumn: 'span 2' }}>
                 <label>Catalog item</label>
                 <SearchSelect value={pick[def.key] ?? ''} onChange={(v) => setPick((p) => ({ ...p, [def.key]: v }))} allowEmpty
                   placeholder={`Search ${def.title.toLowerCase()}…`}
-                  options={opts.map((d) => ({ value: d.id, label: `${d.model}${d.sell ? ` ($${d.sell})` : ''}` }))} />
+                  options={opts.map((d) => ({ value: d.id, label: `${d.model}${d.sell ? ` ($${dollars(d.sell)})` : ''}` }))} />
               </div>
               <div>
                 <label>Qty</label>
@@ -4023,7 +4445,7 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
               <button onClick={() => addCatalog(def)} disabled={!pick[def.key]}>+ Add item</button>
               {def.allowManual && <button onClick={() => addManual(def)}>+ Manual row</button>}
               {(LCD_MANUAL_TEMPLATES[def.key] ?? []).map((tpl) => (
-                <button key={tpl.description} onClick={() => addManual(def, tpl)} title={`$${tpl.unitCost} cost`}>+ {tpl.description}</button>
+                <button key={tpl.description} onClick={() => addManual(def, tpl)} title={`$${dollars(tpl.unitCost)} cost`}>+ {tpl.description}</button>
               ))}
             </div>
             {secLines.length > 0 && (
@@ -4048,12 +4470,12 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                   l.manual ? (
                     <input style={{ width: 90, textAlign: 'right' }} type="number" value={l.unitCost ?? 0} title="Unit cost" onChange={(e) => updateLine(i, { unitCost: Number(e.target.value) })} />
                   ) : (
-                    <span style={{ width: 90, textAlign: 'right' }}>{costOf(l).toLocaleString()}</span>
+                    <span style={{ width: 90, textAlign: 'right' }}>{dollars(costOf(l))}</span>
                   )
                 )}
-                <span style={{ width: 90, textAlign: 'right' }}>{sellOf(l).toLocaleString()}</span>
+                <span style={{ width: 90, textAlign: 'right' }}>{dollars(sellOf(l))}</span>
                 <input style={{ width: 64 }} type="number" min="1" value={l.qty} onChange={(e) => updateLine(i, { qty: Number(e.target.value) || 1 })} />
-                <span style={{ width: 100, textAlign: 'right' }}>{quote.currency?.code} {(sellOf(l) * l.qty).toLocaleString()}</span>
+                <span style={{ width: 100, textAlign: 'right' }}>{quote.currency?.code} {dollars(sellOf(l) * l.qty)}</span>
                 {isAdmin && (
                   l.manual ? (
                     <input
@@ -4080,7 +4502,7 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       <div className="card">
         <div className="list-row" style={{ fontWeight: 600 }}>
           <span>Total (fixed 30% margin)</span>
-          <span>{quote.currency?.code} {grand.toLocaleString()}</span>
+          <span>{quote.currency?.code} {dollars(grand)}</span>
         </div>
         <p className="muted" style={{ margin: '2px 0 8px', fontSize: 12 }}>
           Line prices are list reference; the quote uses the fixed-margin total — ROUND(Σ cost ÷ (1 − 30%), $10). Server is authoritative.
@@ -4092,24 +4514,25 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           </div>
           <div className="list-row" style={{ fontSize: 13 }}>
             <span style={{ flex: 1 }}>Total Hardware @ margin</span>
-            <span>{quote.currency?.code} {hardwareSell.toLocaleString()}</span>
+            <span>{quote.currency?.code} {dollars(hardwareSell)}</span>
           </div>
           <div className="list-row" style={{ fontSize: 13 }}>
             <span style={{ flex: 1 }}>Bracket &amp; Shroud @ margin</span>
-            <span>{quote.currency?.code} {bracketSell.toLocaleString()}</span>
+            <span>{quote.currency?.code} {dollars(bracketSell)}</span>
           </div>
           <div className="list-row" style={{ fontSize: 13 }}>
             <span style={{ flex: 1 }}>Total Services @ margin</span>
-            <span>{quote.currency?.code} {servicesSell.toLocaleString()}</span>
+            <span>{quote.currency?.code} {dollars(servicesSell)}</span>
           </div>
           <div className="list-row" style={{ fontWeight: 700 }}>
             <span style={{ flex: 1 }}>Total At Fixed Margin</span>
-            <span>{quote.currency?.code} {grand.toLocaleString()}</span>
+            <span>{quote.currency?.code} {dollars(grand)}</span>
           </div>
         </div>
+        {saveErr && <div className="error" style={{ marginTop: 10 }}>{saveErr}</div>}
         <div className="step-actions">
-          <button className="primary" onClick={save} disabled={busy || lines.length === 0}>
-            {busy ? 'Saving…' : isEditing ? 'Save changes' : '+ Add LCD screen'}
+          <button className="primary" onClick={() => void save()} disabled={busy || lines.length === 0}>
+            {busy ? 'Saving…' : isEditing ? 'Save changes' : 'Add LCD screen to quote'}
           </button>
           {isEditing && (
             <button className="ghost" onClick={() => onCancelEdit?.()} disabled={busy} style={{ marginLeft: 8 }}>
@@ -4195,55 +4618,71 @@ function LedOptionsEditor({ quote, screen, onChange }: { quote: Quote; screen: L
     }
   };
 
+  // Same sections as the add form (new flow): Freight → Metalwork → Installation → Extras.
+  const editorField = (t: (typeof LED_OPTION_TABLES)[number]) => (
+    <div key={t.key}>
+      {t.key === 'coatingId' ? (
+        <>
+          <label title={`${PROTECTIVE_COATING} — priced per m² from the coating catalogue`}>
+            Protective coating
+          </label>
+          <input
+            type="checkbox"
+            checked={screenGobIncluded || (!screenIsCob && !!selected.coatingId)}
+            disabled={!canWrite || screenIsCob || screenGobIncluded}
+            onChange={(e) => {
+              const row = protectiveCoatingRow(optionRows.coatingId);
+              setSelected((p) => ({ ...p, coatingId: e.target.checked && row ? String(row.id) : '' }));
+              setSaved(false);
+            }}
+            style={{ width: 'auto' }}
+          />
+          {screenGobIncluded ? (
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+              Included — this product&apos;s price already includes GOB protective coating.
+            </p>
+          ) : screenIsCob && (
+            <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+              Not needed — this is a COB panel, already resin-sealed.
+            </p>
+          )}
+        </>
+      ) : (
+        <>
+          <label>{t.label}</label>
+          <SearchSelect
+            value={selected[t.key]}
+            onChange={(v) => { setSelected((p) => ({ ...p, [t.key]: v })); setSaved(false); }}
+            allowEmpty
+            placeholder={`Select ${t.label.toLowerCase()}…`}
+            options={(optionRows[t.key] ?? []).map((o) => ({ value: o.id, label: o.name ?? o.model ?? '' }))}
+            disabled={!canWrite}
+          />
+        </>
+      )}
+    </div>
+  );
+  const editorFields = (keys: readonly LedOptionKey[]) =>
+    LED_OPTION_TABLES.filter((t) => keys.includes(t.key)).map(editorField);
+
   return (
     <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px dashed var(--border)' }}>
       <p className="muted" style={{ marginTop: 0 }}>
         Options &amp; services for this screen — all optional. Saving re-prices the screen.
       </p>
+      <h4 style={{ margin: '6px 0 4px' }} data-section="Freight">Freight</h4>
+      <div className="grid3">{editorFields(FREIGHT_KEYS)}</div>
+      <h4 style={{ margin: '14px 0 4px' }} data-section="Metalwork">Metalwork</h4>
+      <MetalworkFields
+        frameId={selected.frameId} trimId={selected.trimId} backCover={backCover}
+        frames={optionRows.frameId ?? []} trims={optionRows.trimId ?? []} disabled={!canWrite}
+        onFrame={(v) => { setSelected((p) => ({ ...p, frameId: v })); setSaved(false); }}
+        onTrim={(v) => { setSelected((p) => ({ ...p, trimId: v })); setSaved(false); }}
+        onBackCover={(v) => { setBackCover(v); setSaved(false); }}
+      />
+      <h4 style={{ margin: '14px 0 4px' }} data-section="Installation">Installation</h4>
       <div className="grid3">
-        {LED_OPTION_TABLES.map((t) => (
-          <div key={t.key}>
-            {t.key === 'coatingId' ? (
-              <>
-                <label title={`${PROTECTIVE_COATING} — priced per m² from the coating catalogue`}>
-                  Protective coating
-                </label>
-                <input
-                  type="checkbox"
-                  checked={screenGobIncluded || (!screenIsCob && !!selected.coatingId)}
-                  disabled={!canWrite || screenIsCob || screenGobIncluded}
-                  onChange={(e) => {
-                    const row = protectiveCoatingRow(optionRows.coatingId);
-                    setSelected((p) => ({ ...p, coatingId: e.target.checked && row ? String(row.id) : '' }));
-                    setSaved(false);
-                  }}
-                  style={{ width: 'auto' }}
-                />
-                {screenGobIncluded ? (
-                  <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-                    Included — this product&apos;s price already includes GOB protective coating.
-                  </p>
-                ) : screenIsCob && (
-                  <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
-                    Not needed — this is a COB panel, already resin-sealed.
-                  </p>
-                )}
-              </>
-            ) : (
-              <>
-                <label>{t.label}</label>
-                <SearchSelect
-                  value={selected[t.key]}
-                  onChange={(v) => { setSelected((p) => ({ ...p, [t.key]: v })); setSaved(false); }}
-                  allowEmpty
-                  placeholder={`Select ${t.label.toLowerCase()}…`}
-                  options={(optionRows[t.key] ?? []).map((o) => ({ value: o.id, label: o.name ?? o.model ?? '' }))}
-                  disabled={!canWrite}
-                />
-              </>
-            )}
-          </div>
-        ))}
+        {editorFields(INSTALL_KEYS)}
         {/* Install labour hours — sits with the install pickers, since it drives the same
             "Install, labour & freight" line. Blank = estimate from geometry + options. */}
         <div>
@@ -4277,12 +4716,14 @@ function LedOptionsEditor({ quote, screen, onChange }: { quote: Quote; screen: L
           </p>
         </div>
       </div>
+      <h4 style={{ margin: '14px 0 4px' }} data-section="Extras">Extras</h4>
+      <div className="grid3">{editorFields(['gobId', ...EXTRAS_KEYS])}</div>
       {/* Components are read-only here: this panel PATCHes options only — `updateLedScreenSchema`
           carries no `components`, and re-pricing them is the full-edit path's job. Without this the
           controller attached to a screen was invisible from the panel people actually open. */}
       {(screen.components?.length ?? 0) > 0 && (
         <>
-          <h4 style={{ margin: '14px 0 4px' }}>Components</h4>
+          <h4 style={{ margin: '14px 0 4px' }} data-section="Components">Components</h4>
           <div>
             {(screen.components ?? []).map((c) => {
               const def = LED_COMPONENT_TABLES.find((t) => t.componentType === c.componentType);
@@ -4301,7 +4742,7 @@ function LedOptionsEditor({ quote, screen, onChange }: { quote: Quote; screen: L
           </p>
         </>
       )}
-      <h4 style={{ margin: '14px 0 4px' }}>Housing &amp; descriptions</h4>
+      <h4 style={{ margin: '14px 0 4px' }} data-section="Housing & descriptions">Housing &amp; descriptions</h4>
       <div className="grid3">
         <div>
           <label title="Charge the controller once for this row instead of once per screen">
@@ -4321,15 +4762,11 @@ function LedOptionsEditor({ quote, screen, onChange }: { quote: Quote; screen: L
           </p>
         </div>
         <div>
-          <label>Back cover</label>
-          <input type="checkbox" checked={backCover} disabled={!canWrite} onChange={(e) => { setBackCover(e.target.checked); setSaved(false); }} style={{ width: 'auto' }} />
-        </div>
-        <div>
           <label>Frame / housing description</label>
           <input value={frameNote} disabled={!canWrite} onChange={(e) => { setFrameNote(e.target.value); setSaved(false); }} placeholder="optional" />
         </div>
         <div>
-          <label>Service description suffix</label>
+          <label title="Extra text added to the end of this screen's service line on the proposal">Service description suffix</label>
           <input value={serviceDescriptionSuffix} disabled={!canWrite} onChange={(e) => { setServiceDescriptionSuffix(e.target.value); setSaved(false); }} placeholder="optional" />
         </div>
       </div>
@@ -4378,11 +4815,23 @@ interface PriceResult {
  * between the whole job and per screen. Sell figures are each screen's price after line discounts
  * (before the quote discount); cost + margin columns only when the role may see cost.
  */
-function BreakdownByType({ breakdown, cur, costVisible }: { breakdown: QuoteBreakdown; cur: string; costVisible: boolean }) {
-  const [view, setView] = useState<'job' | 'screen'>('job');
-  const money = (n: number) => `${cur} ${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+function BreakdownByType({ breakdown, cur, costVisible, sections, onAdjust }: {
+  breakdown: QuoteBreakdown; cur: string; costVisible: boolean;
+  /** Feedback #44 — the price sections (for each screen's current adjustments) + the setter. */
+  sections?: PriceSection[];
+  onAdjust?: (type: 'led' | 'lcd', screenId: string, key: string, value: number | null) => Promise<void>;
+}) {
+  // Feedback #68 — open on the per-screen summary.
+  const [view, setView] = useState<'job' | 'screen'>('screen');
+  const money = (n: number) => `${cur} ${dollars(n)}`;
   const marginPct = (sell: number, cost: number | null) =>
     cost == null || sell <= 0 ? '—' : `${(((sell - cost) / sell) * 100).toFixed(1)}%`;
+  // Feedback #44 — current element adjustments for a screen (from its price section).
+  const adjFor = (type: string, screenId: string): Record<string, number> =>
+    sections?.find((x) => x.type === type && x.screenId === screenId)?.adjustments ?? {};
+  // Total cost across every group (null when cost is hidden for this role).
+  const groupCost = (gs: QuoteBreakdown['job']['groups']): number | null =>
+    costVisible ? Object.values(gs).reduce((t, a) => t + (a.cost ?? 0), 0) : null;
   // Only show groups that carry something somewhere in the job (keeps the table short).
   const groups = breakdown.groups.filter(
     (g) => breakdown.job.groups[g.key].sell !== 0 || (breakdown.job.groups[g.key].cost ?? 0) !== 0,
@@ -4391,7 +4840,7 @@ function BreakdownByType({ breakdown, cur, costVisible }: { breakdown: QuoteBrea
   return (
     <div style={{ marginBottom: 18 }}>
       <div className="topbar">
-        <b>Breakdown by type</b>
+        <b>Screens summary</b>
         <div className="row-actions">
           <button className={view === 'job' ? 'primary' : 'ghost'} onClick={() => setView('job')}>Whole job</button>
           <button className={view === 'screen' ? 'primary' : 'ghost'} onClick={() => setView('screen')}>Per screen</button>
@@ -4444,6 +4893,7 @@ function BreakdownByType({ breakdown, cur, costVisible }: { breakdown: QuoteBrea
                 <th>Screen</th>
                 {groups.map((g) => <th key={g.key} className="cell-num">{g.label}</th>)}
                 <th className="cell-num">Total</th>
+                {costVisible && <th className="cell-num">Margin</th>}
               </tr>
             </thead>
             <tbody>
@@ -4452,10 +4902,18 @@ function BreakdownByType({ breakdown, cur, costVisible }: { breakdown: QuoteBrea
                   <td>
                     {sc.name} <span className="muted">· {sc.type.toUpperCase()}{sc.qty > 1 ? ` × ${sc.qty}` : ''}</span>
                   </td>
-                  {groups.map((g) => (
-                    <td key={g.key} className="cell-num">{money(sc.groups[g.key].sell)}</td>
-                  ))}
+                  {groups.map((g) => {
+                    const adj = adjFor(sc.type, sc.screenId)[g.key];
+                    return (
+                      <td key={g.key} className="cell-num" title={adj ? `Includes a fixed adjustment of ${money(adj)}${sc.type === 'led' && sc.qty > 1 ? ' per unit' : ''}` : undefined}>
+                        {money(sc.groups[g.key].sell)}{adj ? ' ✎' : ''}
+                      </td>
+                    );
+                  })}
                   <td className="cell-num"><b>{money(sc.total)}</b></td>
+                  {costVisible && (
+                    <td className="cell-num">{marginPct(sc.total, groupCost(sc.groups))}</td>
+                  )}
                 </tr>
               ))}
               <tr>
@@ -4464,12 +4922,109 @@ function BreakdownByType({ breakdown, cur, costVisible }: { breakdown: QuoteBrea
                   <td key={g.key} className="cell-num"><b>{money(breakdown.job.groups[g.key].sell)}</b></td>
                 ))}
                 <td className="cell-num"><b>{money(breakdown.job.total)}</b></td>
+                {costVisible && (
+                  <td className="cell-num"><b>{marginPct(breakdown.job.total, groupCost(breakdown.job.groups))}</b></td>
+                )}
               </tr>
             </tbody>
           </table>
         )}
       </div>
+      {onAdjust && <ElementAdjustPanel breakdown={breakdown} cur={cur} adjFor={adjFor} onAdjust={onAdjust} />}
     </div>
+  );
+}
+
+/**
+ * Feedback #44 — change the price of ONE element of a screen (e.g. metalwork −$500) and keep it:
+ * the adjustment is a fixed $ amount added after pricing, so re-pricing, re-editing the screen or a
+ * pinned screen price never undo it. The quote discount still applies to the whole job afterwards.
+ */
+function ElementAdjustPanel({ breakdown, cur, adjFor, onAdjust }: {
+  breakdown: QuoteBreakdown; cur: string;
+  adjFor: (type: string, screenId: string) => Record<string, number>;
+  onAdjust: (type: 'led' | 'lcd', screenId: string, key: string, value: number | null) => Promise<void>;
+}) {
+  const [target, setTarget] = useState('');
+  const [key, setKey] = useState('frame');
+  const [amount, setAmount] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const screen = breakdown.screens.find((x) => `${x.type}:${x.screenId}` === target);
+  const labelOf = (k: string) => breakdown.groups.find((g) => g.key === k)?.label ?? k;
+  const run = async (type: 'led' | 'lcd', screenId: string, k: string, value: number | null) => {
+    setBusy(true); setErr(null);
+    try { await onAdjust(type, screenId, k, value); if (value != null) setAmount(''); }
+    catch (e) { setErr(e instanceof Error ? e.message : 'Could not save the adjustment'); }
+    finally { setBusy(false); }
+  };
+  const existing = breakdown.screens.flatMap((x) =>
+    Object.entries(adjFor(x.type, x.screenId)).map(([k, v]) => ({ x, k, v })));
+  const n = Number(amount);
+  const valid = amount.trim() !== '' && Number.isFinite(n) && n !== 0;
+  return (
+    <div style={{ marginTop: 10 }}>
+      <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
+        Change one element&apos;s price — e.g. <b>-500</b> on Metalwork. It stays fixed when the screen is re-priced.
+      </div>
+      <div className="list-row" style={{ alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ minWidth: 200 }}>
+          <SearchSelect value={target} onChange={setTarget} placeholder="Screen…"
+            options={breakdown.screens.map((x) => ({ value: `${x.type}:${x.screenId}`, label: `${x.name} · ${x.type.toUpperCase()}` }))} />
+        </div>
+        <div style={{ minWidth: 150 }}>
+          <SearchSelect value={key} onChange={setKey}
+            options={breakdown.groups.map((g) => ({ value: g.key, label: g.label }))} />
+        </div>
+        <label className="muted" style={{ display: 'flex', alignItems: 'center', gap: 4, margin: 0 }}>
+          {cur} ±
+          <input type="number" step="1" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="-500" style={{ width: 110 }} />
+        </label>
+        {screen?.type === 'led' && screen.qty > 1 && <span className="muted" style={{ fontSize: 12 }}>per unit (× {screen.qty})</span>}
+        <button className="primary" disabled={!screen || !valid || busy}
+          onClick={() => screen && run(screen.type, screen.screenId, key, n)}>
+          {busy ? 'Saving…' : 'Apply'}
+        </button>
+      </div>
+      {err && <div className="error" style={{ marginTop: 6 }}>{err}</div>}
+      {existing.length > 0 && (
+        <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          {existing.map(({ x, k, v }) => (
+            <span key={`${x.type}:${x.screenId}:${k}`} className="pill" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              {x.name} · {labelOf(k)} {v > 0 ? '+' : '−'}{cur} {dollars(Math.abs(v))}
+              <button className="ghost" style={{ padding: '0 4px', fontSize: 12 }} disabled={busy}
+                onClick={() => run(x.type, x.screenId, k, null)} title="Remove this adjustment">✕</button>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Feedback #69 — "Suppress zeros": hide the $0 rows (e.g. "Coating (none)") in a screen's price lines.
+// One preference for every breakdown, remembered in this browser.
+const SUPPRESS_ZEROS_KEY = 'quotezen_suppress_zeros';
+function useSuppressZeros(): [boolean, () => void] {
+  const [on, setOn] = useState(false);
+  useEffect(() => {
+    if (typeof window !== 'undefined') setOn(window.localStorage.getItem(SUPPRESS_ZEROS_KEY) === '1');
+  }, []);
+  const toggle = () =>
+    setOn((v) => {
+      if (typeof window !== 'undefined') window.localStorage.setItem(SUPPRESS_ZEROS_KEY, v ? '0' : '1');
+      return !v;
+    });
+  return [on, toggle];
+}
+const isZeroLine = (l: { cost?: unknown; sell?: unknown; effectiveSell?: unknown }): boolean =>
+  Number(l.sell ?? 0) === 0 && Number(l.cost ?? 0) === 0 && Number(l.effectiveSell ?? 0) === 0;
+function SuppressZerosToggle({ on, onToggle, hidden }: { on: boolean; onToggle: () => void; hidden: number }) {
+  return (
+    <button type="button" className={on ? 'primary' : 'ghost'} onClick={onToggle} style={{ fontSize: 12, padding: '2px 8px' }}
+      title="Hide or show the lines priced at $0">
+      {on ? `Show $0 lines${hidden ? ` (${hidden} hidden)` : ''}` : 'Hide $0 lines'}
+    </button>
   );
 }
 
@@ -4488,8 +5043,14 @@ function ScreenBreakdownTable({
   setDiscDraft: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   commitDiscount: (type: 'led' | 'lcd' | 'licence', lineId: string, raw: string) => void;
 }) {
+  const [hideZeros, toggleZeros] = useSuppressZeros();
   if (section.lines.length === 0) return <p className="muted" style={{ margin: '6px 0 0' }}>No priced lines yet.</p>;
+  const shownLines = hideZeros ? section.lines.filter((l) => !isZeroLine(l)) : section.lines;
   return (
+    <>
+    <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 6 }}>
+      <SuppressZerosToggle on={hideZeros} onToggle={toggleZeros} hidden={section.lines.length - shownLines.length} />
+    </div>
     <div className="table-wrap" style={{ marginTop: 6 }}>
       <table>
         <thead>
@@ -4503,12 +5064,12 @@ function ScreenBreakdownTable({
           </tr>
         </thead>
         <tbody>
-          {section.lines.map((l) => (
+          {shownLines.map((l) => (
             <tr key={l.id}>
               <td>{l.label} <span className="muted">{l.category ? `· ${l.category}` : ''}</span></td>
               <td className="cell-num">{l.qty}</td>
-              {costVisible && <td className="cell-num">{cur} {Number(l.cost ?? 0).toLocaleString()}</td>}
-              <td className="cell-num">{cur} {Number(l.sell ?? 0).toLocaleString()}</td>
+              {costVisible && <td className="cell-num">{cur} {dollars(l.cost ?? 0)}</td>}
+              <td className="cell-num">{cur} {dollars(l.sell ?? 0)}</td>
               <td className="cell-num">
                 {canWrite && section.type !== 'licence' ? (
                   <input
@@ -4525,12 +5086,13 @@ function ScreenBreakdownTable({
                   <span>{l.discountPct != null ? `${(l.discountPct * 100).toFixed(l.discountPct * 100 % 1 ? 1 : 0)}%` : '—'}</span>
                 )}
               </td>
-              <td className="cell-num">{cur} {Number(l.effectiveSell).toLocaleString()}</td>
+              <td className="cell-num">{cur} {dollars(l.effectiveSell)}</td>
             </tr>
           ))}
         </tbody>
       </table>
     </div>
+    </>
   );
 }
 
@@ -4683,10 +5245,15 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
       <span>
         {changed && (
           <s className="muted" style={{ marginRight: 6 }} title="Before line discounts">
-            {cur} {base.toLocaleString()}
+            {cur} {dollars(base)}
           </s>
         )}
-        {cur} {effective.toLocaleString()}
+        {cur} {dollars(effective)}
+        {section?.margin != null && (
+          <span style={{ marginLeft: 8 }}>
+            <ScreenMarginPill margin={section.margin} floor={price?.totals.marginFloor ?? null} />
+          </span>
+        )}
       </span>
     );
   };
@@ -4744,6 +5311,43 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
   };
   const cancelEdit = () => setEditing(null);
 
+  // Feedback #41 / #57 / #49 / #66 — switching screen, adding a new one or cloning goes through the
+  // unsaved-changes guard, so edits on the open screen are never silently dropped.
+  const unsaved = useUnsavedGuard();
+  // Bumped to remount the open form clean (a new screen, or "Discard" on the floating bar).
+  const [formKey, setFormKey] = useState(0);
+  const editGuarded = (type: 'LED' | 'LCD', id: string) => unsaved.guard(() => startEdit(type, id));
+  const addNew = (type: 'LED' | 'LCD') =>
+    unsaved.guard(() => {
+      setEditing(null);
+      setExpanded(null);
+      setScreenType(type);
+      setFormKey((k) => k + 1);
+      if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  const discardChanges = () => {
+    unsaved.setDirty(false);
+    setFormDirty(false);
+    setFormKey((k) => k + 1);
+  };
+  // "LED 1", "LCD 2" — the screen's position in its list (feedback #49: identify Screen 1 etc.).
+  const ledNo = (id: string) => quote.ledScreens.findIndex((x) => x.id === id) + 1;
+  const lcdNo = (id: string) => quote.lcdScreens.findIndex((x) => x.id === id) + 1;
+  const editingLabel = (() => {
+    if (!editing) return null;
+    if (editing.type === 'LED') {
+      const sc = quote.ledScreens.find((x) => x.id === editing.id);
+      return `LED ${ledNo(editing.id)}${sc ? ` · ${ledScreenLabel(sc)}` : ''}`;
+    }
+    const sc = quote.lcdScreens.find((x) => x.id === editing.id);
+    return `LCD ${lcdNo(editing.id)}${sc ? ` · ${lcdScreenLabel(sc)}` : ''}`;
+  })();
+  const scrollToList = () =>
+    document.getElementById('screens-on-quote')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  // The wizard's sticky bar has a slot for this step's screen picker (feedback #57).
+  const [barSlot, setBarSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => { setBarSlot(document.getElementById('wizard-bar-slot')); }, []);
+
   // LED list management.
   const removeLed = async (sid: string) => {
     await api(`/quotes/${quote.id}/led-screens/${sid}`, { method: 'DELETE' });
@@ -4754,10 +5358,16 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
     await api(`/quotes/${quote.id}/led-screens/${sid}/qty`, { method: 'PATCH', body: JSON.stringify({ qty }) });
     await onChange();
   };
-  const duplicateLed = async (sid: string) => {
-    await api(`/quotes/${quote.id}/led-screens/${sid}/duplicate`, { method: 'POST', body: JSON.stringify({}) });
-    await onChange();
-  };
+  // Feedback #67 — Clone: copy the screen, then open the copy in the editor for the small changes.
+  const cloneScreen = (type: 'LED' | 'LCD', sid: string) =>
+    unsaved.guard(() => {
+      void (async () => {
+        const path = type === 'LED' ? 'led-screens' : 'lcd-screens';
+        const copy = await api<{ id: string | number }>(`/quotes/${quote.id}/${path}/${sid}/duplicate`, { method: 'POST', body: JSON.stringify({}) });
+        await onChange();
+        startEdit(type, String(copy.id));
+      })();
+    });
   const moveLed = async (index: number, dir: -1 | 1) => {
     const ids = quote.ledScreens.map((s) => Number(s.id));
     const target = index + dir;
@@ -4778,17 +5388,68 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
   // the user is leaving a type they never added a screen for. Both are silent losses otherwise.
   const requestScreenType = (next: 'LED' | 'LCD') => {
     if (next === screenType) return;
+    // Unsaved edits → the wizard-wide dialog, which can also SAVE them (feedback #41).
+    if (unsaved.dirty) { unsaved.guard(() => setScreenType(next)); return; }
     if (formDirty || screenCountFor(screenType) === 0) { setPendingType(next); return; }
     setScreenType(next);
   };
 
   const totalScreens = quote.ledScreens.length + quote.lcdScreens.length;
 
+  const screenBar = (
+    <div className="screen-bar">
+      <b>
+        {editingLabel
+          ? `Editing ${editingLabel}`
+          : canWrite ? `New ${screenType} screen` : `${totalScreens} screen${totalScreens === 1 ? '' : 's'}`}
+      </b>
+      {unsaved.dirty && (
+        <span className="pill" style={{ background: 'rgba(245,158,11,0.18)', color: '#b45309' }}>Unsaved changes</span>
+      )}
+      {canWrite && totalScreens > 0 && (
+        <select
+          aria-label="Switch to another screen"
+          value={editing ? `${editing.type}:${editing.id}` : ''}
+          onChange={(e) => {
+            const [t, sid] = e.target.value.split(':');
+            if (t && sid) editGuarded(t as 'LED' | 'LCD', sid);
+          }}
+        >
+          <option value="">Go to screen…</option>
+          {quote.ledScreens.map((x, i) => (
+            <option key={`led-${x.id}`} value={`LED:${x.id}`}>LED {i + 1} · {ledScreenLabel(x)}</option>
+          ))}
+          {quote.lcdScreens.map((x, i) => (
+            <option key={`lcd-${x.id}`} value={`LCD:${x.id}`}>LCD {i + 1} · {lcdScreenLabel(x)}</option>
+          ))}
+        </select>
+      )}
+      {canWrite && <button type="button" className="ghost" onClick={() => addNew('LED')}>+ Add LED screen</button>}
+      {canWrite && <button type="button" className="ghost" onClick={() => addNew('LCD')}>+ Add LCD screen</button>}
+      {totalScreens > 0 && (
+        <button type="button" className="ghost" onClick={scrollToList}>All screens ({totalScreens}) ↓</button>
+      )}
+    </div>
+  );
+
   return (
     <div>
+      {barSlot && createPortal(screenBar, barSlot)}
+      {/* Feedback #58 — while the open screen has unsaved changes, Save / Discard float on screen. */}
+      {canWrite && unsaved.dirty && (
+        <div className="unsaved-bar" role="status">
+          <span>
+            Unsaved changes on <b>{editingLabel ?? `this new ${screenType} screen`}</b>
+          </span>
+          <button type="button" className="primary" onClick={() => void unsaved.saveNow()}>
+            {editing ? 'Save changes' : `Add ${screenType} screen to quote`}
+          </button>
+          <button type="button" className="ghost" onClick={discardChanges}>Discard</button>
+        </div>
+      )}
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }}>Select Screens</h3>
+          <h3 style={{ margin: 0 }} data-section="Screens">Screens</h3>
           <div style={{ display: 'flex', gap: 8 }}>
             {canWrite && !editing && (
               <>
@@ -4807,7 +5468,7 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
 
       {canWrite && screenType === 'LED' && (
         <LedAddForm
-          key={editLed ? `edit-${editLed.id}` : 'add'}
+          key={`${editLed ? `edit-${editLed.id}` : 'add'}-${formKey}`}
           quote={quote}
           onChange={onChange}
           editScreen={editLed}
@@ -4817,7 +5478,7 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
       )}
       {canWrite && screenType === 'LCD' && (
         <LcdAddForm
-          key={editLcd ? `edit-${editLcd.id}` : 'add'}
+          key={`${editLcd ? `edit-${editLcd.id}` : 'add'}-${formKey}`}
           quote={quote}
           onChange={onChange}
           editScreen={editLcd}
@@ -4836,8 +5497,8 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
         />
       )}
 
-      <div className="card">
-        <h3 style={{ marginTop: 0 }}>Screens on this quote ({totalScreens})</h3>
+      <div className="card" id="screens-on-quote" style={{ scrollMarginTop: 160 }}>
+        <h3 style={{ marginTop: 0 }} data-section="Screens on this quote">Screens on this quote ({totalScreens})</h3>
         {/* Just a list placeholder — the "screens are optional / licences only" explanation lives in
             NoScreensDialog so it is stated once, at the moment the user tries to move on. */}
         {totalScreens === 0 && <p className="muted">None yet.</p>}
@@ -4846,13 +5507,18 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
           <div key={`led-${s.id}`} style={{ borderBottom: '1px solid var(--border)', paddingBottom: 10, marginBottom: 10 }}>
             <div className="list-row">
               <div>
-                <span className="pill" style={{ marginRight: 6 }}>LED</span>
+                <span className="pill" style={{ marginRight: 6 }}>LED {i + 1}</span>
                 <b>{ledScreenLabel(s)}</b>{' '}
+                {/* Feedback #64 — size, pixel pitch, brightness and ratio (orientation not needed). */}
                 <span className="muted">
                   {[
-                    s.resolutionWpx && s.resolutionHpx ? `${s.resolutionWpx}×${s.resolutionHpx}px` : '',
-                    s.orientation ?? '',
+                    Number(s.desiredWidthMm) > 0 && Number(s.desiredHeightMm) > 0
+                      ? `${Math.round(Number(s.desiredWidthMm))}×${Math.round(Number(s.desiredHeightMm))}mm`
+                      : '',
+                    s.ledProduct?.pixelPitchH != null ? `${Number(s.ledProduct.pixelPitchH)}mm pitch` : '',
+                    s.ledProduct?.brightnessNits ? `${s.ledProduct.brightnessNits.toLocaleString()} nits` : '',
                     s.aspectRatio?.ratioLabel ?? '',
+                    s.resolutionWpx && s.resolutionHpx ? `${s.resolutionWpx}×${s.resolutionHpx}px` : '',
                   ].filter(Boolean).join(' · ')}
                 </span>
               </div>
@@ -4878,8 +5544,8 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                     ...(canWrite
                       ? ([
                           'divider',
-                          { label: '✎ Edit', onClick: () => startEdit('LED', s.id) },
-                          { label: 'Duplicate', onClick: () => duplicateLed(s.id) },
+                          { label: '✎ Edit', onClick: () => editGuarded('LED', s.id) },
+                          { label: '⧉ Clone (copy and edit)', onClick: () => cloneScreen('LED', s.id) },
                           { label: '▲ Move up', disabled: i === 0, onClick: () => moveLed(i, -1) },
                           { label: '▼ Move down', disabled: i === quote.ledScreens.length - 1, onClick: () => moveLed(i, 1) },
                           'divider',
@@ -4899,12 +5565,14 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
           </div>
         ))}
 
-        {quote.lcdScreens.map((s) => (
+        {quote.lcdScreens.map((s, i) => (
           <div key={`lcd-${s.id}`} style={{ borderBottom: '1px solid var(--border)', paddingBottom: 10, marginBottom: 10 }}>
             <div className="list-row">
               <div>
-                <span className="pill" style={{ marginRight: 6 }}>LCD</span>
-                <b>{lcdScreenLabel(s)}</b>
+                <span className="pill" style={{ marginRight: 6 }}>LCD {i + 1}</span>
+                <b>{lcdScreenLabel(s)}</b>{' '}
+                {/* Feedback #64 — the display size. */}
+                {s.display?.sizeInch != null && <span className="muted">{Number(s.display.sizeInch)}&quot;</span>}
               </div>
               <div className="row-actions" style={{ alignItems: 'center' }}>
                 {screenPrice('lcd', s.id, s.priceTotal, 1)}
@@ -4912,7 +5580,12 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                   active={bkOpen.has(`lcd-${s.id}`) || (editing?.type === 'LCD' && editing.id === s.id)}
                   items={[
                     { label: bkOpen.has(`lcd-${s.id}`) ? 'Hide cost breakdown' : 'Cost breakdown', onClick: () => toggleBk(`lcd-${s.id}`) },
-                    ...(canWrite ? ([{ label: '✎ Edit', onClick: () => startEdit('LCD', s.id) }] as RowMenuItem[]) : []),
+                    ...(canWrite
+                      ? ([
+                          { label: '✎ Edit', onClick: () => editGuarded('LCD', s.id) },
+                          { label: '⧉ Clone (copy and edit)', onClick: () => cloneScreen('LCD', s.id) },
+                        ] as RowMenuItem[])
+                      : []),
                   ]}
                 />
               </div>
@@ -4930,7 +5603,7 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
       {totalScreens > 0 && (
         <div className="card">
           <div className="topbar">
-            <h3 style={{ margin: 0 }}>Quote totals</h3>
+            <h3 style={{ margin: 0 }} data-section="Quote totals">Quote totals</h3>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               {priceBusy && <span className="muted" aria-live="polite">Updating…</span>}
               <button className="ghost" onClick={() => void loadPrice()} disabled={priceBusy}>↻ Refresh</button>
@@ -4968,7 +5641,7 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                         {price.licences.map((l, li) => (
                           <tr key={li}>
                             <td>{l.screenType}</td><td className="muted">{l.tier}</td><td className="cell-num">{l.qty}</td>
-                            <td>{l.isInteractive ? 'Yes' : 'No'}</td><td className="cell-num">{cur} {Number(l.annual).toLocaleString()}</td>
+                            <td>{l.isInteractive ? 'Yes' : 'No'}</td><td className="cell-num">{cur} {dollars(l.annual)}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -4978,16 +5651,16 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
               )}
 
               <div className="totals">
-                <div className="stat"><div className="label">Equipment</div><div className="value">{cur} {Number(price?.totals.equipment ?? quote.totalEquipment).toLocaleString()}</div></div>
-                <div className="stat"><div className="label">Services</div><div className="value">{cur} {Number(price?.totals.services ?? quote.totalServices).toLocaleString()}</div></div>
-                <div className="stat"><div className="label">Recurring / yr</div><div className="value">{cur} {Number(price?.totals.recurring ?? quote.totalRecurring).toLocaleString()}</div></div>
+                <div className="stat"><div className="label">Equipment</div><div className="value">{cur} {dollars(price?.totals.equipment ?? quote.totalEquipment)}</div></div>
+                <div className="stat"><div className="label">Services</div><div className="value">{cur} {dollars(price?.totals.services ?? quote.totalServices)}</div></div>
+                <div className="stat"><div className="label">Recurring / yr</div><div className="value">{cur} {dollars(price?.totals.recurring ?? quote.totalRecurring)}</div></div>
                 {price?.discount && price.discount.pct > 0 && (
                   <div className="stat">
                     <div className="label">Discount ({(price.discount.pct * 100).toFixed(price.discount.pct * 100 % 1 ? 1 : 0)}% · {price.discount.scope === 'recurring' ? 'per renewal' : 'one-off'})</div>
-                    <div className="value" style={{ color: 'var(--danger, #dc2626)' }}>− {cur} {Number(price.discount.amount).toLocaleString()}</div>
+                    <div className="value" style={{ color: 'var(--danger, #dc2626)' }}>− {cur} {dollars(price.discount.amount)}</div>
                   </div>
                 )}
-                <div className="stat"><div className="label">Grand total</div><div className="value">{cur} {Number(price?.totals.grandTotal ?? quote.grandTotal).toLocaleString()}</div></div>
+                <div className="stat"><div className="label">Grand total</div><div className="value">{cur} {dollars(price?.totals.grandTotal ?? quote.grandTotal)}</div></div>
                 {/* Margin is only returned to roles that may see cost (admin); before the first re-price
                     the tiles are shown as placeholders for those roles so the card doesn't jump. */}
                 {!price && getRole() === 'admin' && (
@@ -5052,7 +5725,7 @@ function LicenceStep({ quote, onChange }: { quote: Quote; onChange: () => Promis
     <div>
       {canWrite && (
         <div className="card">
-          <h3 style={{ marginTop: 0 }}>Add SeenCMP licence</h3>
+          <h3 style={{ marginTop: 0 }} data-section="Add SeenCMP licence">Add SeenCMP licence</h3>
           <div className="grid3">
             <div>
               <label>Screen type</label>
@@ -5063,7 +5736,7 @@ function LicenceStep({ quote, onChange }: { quote: Quote; onChange: () => Promis
               />
             </div>
             <div>
-              <label>Volume tier</label>
+              <label title="Licence price band, based on how many screens the client has">Volume tier</label>
               <SearchSelect
                 value={tier}
                 onChange={setTier}
@@ -5195,7 +5868,7 @@ function VersionViewModal({ view, cur, onClose }: { view: VersionView; cur: stri
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const money = (v: unknown): string => `${cur} ${Number(v ?? 0).toLocaleString()}`;
+  const money = (v: unknown): string => `${cur} ${dollars(v as number)}`;
   const createdBy = typeof snapshot.createdBy === 'string'
     ? snapshot.createdBy
     : snapshot.createdBy?.name;
@@ -5394,6 +6067,29 @@ interface PriceLine {
 interface PriceSection {
   type: 'led' | 'lcd' | 'licence'; name: string; screenId?: string; lines: PriceLine[]; total: string;
   overridden?: boolean; targetId?: string; computedTotal?: string;
+  /** Feedback #44 — fixed $ element adjustments (LED: per unit; LCD: whole screen). */
+  adjustments?: Record<string, number>;
+  /** Feedback #45 — this screen's margin (fraction 0..1); admin only, else null/absent. */
+  margin?: string | null;
+}
+
+/**
+ * Feedback #45 — a screen's own margin as a small pill ("Margin 31.2%"), red under the floor.
+ * Renders nothing when the margin isn't returned (non-admin roles never see cost-derived figures).
+ */
+function ScreenMarginPill({ margin, floor }: { margin?: string | null; floor?: number | null }) {
+  if (margin == null) return null;
+  const m = Number(margin);
+  const below = floor != null && m < floor;
+  return (
+    <span
+      className="pill"
+      title={`This screen's margin (before any quote-level discount)${below ? ' — below the margin floor' : ''}`}
+      style={below ? { background: 'var(--danger-bg, #fee2e2)', color: 'var(--danger, #dc2626)' } : undefined}
+    >
+      Margin {(m * 100).toFixed(1)}%
+    </span>
+  );
 }
 interface OverrideSummary {
   id: string; targetType: string; targetId: string | null; fieldName: string;
@@ -5416,6 +6112,7 @@ interface Review {
 }
 
 function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise<void> }) {
+  const [hideZeros, toggleZeros] = useSuppressZeros(); // #69
   const [busy, setBusy] = useState(false);
   const [audit, setAudit] = useState<Audit[]>([]);
   const [bom, setBom] = useState<BomScreen[] | null>(null);
@@ -5678,6 +6375,21 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
     }
   };
 
+  // Feedback #68 — show the screens summary straight away on Review (no click needed).
+  useEffect(() => {
+    if (canPrice) void loadPrice();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Feedback #44 — set / clear a fixed $ adjustment on one element of a screen, then re-price.
+  const adjustElement = async (type: 'led' | 'lcd', screenId: string, key: string, value: number | null) => {
+    await api(`/quotes/${quote.id}/${type}-screens/${screenId}/adjustments`, {
+      method: 'PUT',
+      body: JSON.stringify({ adjustments: { [key]: value } }),
+    });
+    await onChange();
+    await loadPrice();
+  };
+
   // ── Manual price overrides (P1-17.3) ──
   const overrideFor = (targetId?: string): OverrideSummary | undefined =>
     targetId ? price?.overrides?.find((o) => o.targetType === 'led_screen_price' && o.targetId === targetId) : undefined;
@@ -5913,16 +6625,16 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
     <div>
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }}>Totals</h3>
+          <h3 style={{ margin: 0 }} data-section="Totals">Totals</h3>
           <button className="primary" onClick={recompute} disabled={busy}>
             {busy ? 'Recomputing…' : '↻ Recompute'}
           </button>
         </div>
         <div className="totals">
-          <div className="stat"><div className="label">Equipment</div><div className="value">{cur} {Number(quote.totalEquipment).toLocaleString()}</div></div>
-          <div className="stat"><div className="label">Services</div><div className="value">{cur} {Number(quote.totalServices).toLocaleString()}</div></div>
-          <div className="stat"><div className="label">Recurring / yr</div><div className="value">{cur} {Number(quote.totalRecurring).toLocaleString()}</div></div>
-          <div className="stat"><div className="label">Grand total</div><div className="value">{cur} {Number(quote.grandTotal).toLocaleString()}</div></div>
+          <div className="stat"><div className="label">Equipment</div><div className="value">{cur} {dollars(quote.totalEquipment)}</div></div>
+          <div className="stat"><div className="label">Services</div><div className="value">{cur} {dollars(quote.totalServices)}</div></div>
+          <div className="stat"><div className="label">Recurring / yr</div><div className="value">{cur} {dollars(quote.totalRecurring)}</div></div>
+          <div className="stat"><div className="label">Grand total</div><div className="value">{cur} {dollars(quote.grandTotal)}</div></div>
         </div>
       </div>
 
@@ -5930,7 +6642,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
           of the process, once the final figure has been reviewed or the customer has come back. */}
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }}>Discount override</h3>
+          <h3 style={{ margin: 0 }} data-section="Discount override">Discount override</h3>
           {discSavedAt && !discDirty && <span className="muted">✓ Saved {discSavedAt}</span>}
         </div>
         {!canWrite ? (
@@ -5969,7 +6681,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
               </div>
               {isAdmin && (
                 <div>
-                  <label>Target margin (%)</label>
+                  <label title="Type the margin you want; the discount that gives it is filled in for you">Target margin (%)</label>
                   {marginBasis ? (
                     <>
                       <input
@@ -5996,7 +6708,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
                 </div>
               )}
               <div>
-                <label>Discount applies to</label>
+                <label title="One-off: comes off the upfront total. Recurring: comes off the yearly licences">Discount applies to</label>
                 {/* One-off is the only scope offered. The control stays so the quote still states
                     what the discount applies to; the "recurring" option was withdrawn. The API can
                     still express it (see u5.test.ts) — the wizard just never elects it. */}
@@ -6068,7 +6780,8 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
 
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }}>Itemised price</h3>
+          <h3 style={{ margin: 0 }} data-section="Itemised price">Itemised price</h3>
+          {price && <SuppressZerosToggle on={hideZeros} onToggle={toggleZeros} hidden={0} />}
           <button
             className="primary"
             onClick={loadPrice}
@@ -6087,7 +6800,13 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
             {!price.costVisible && (
               <p className="muted" style={{ marginTop: 0 }}>Cost hidden for your role.</p>
             )}
-            {price.breakdown && <BreakdownByType breakdown={price.breakdown} cur={cur} costVisible={price.costVisible} />}
+            {price.breakdown && (
+              <BreakdownByType
+                breakdown={price.breakdown} cur={cur} costVisible={price.costVisible}
+                sections={price.sections}
+                onAdjust={canWrite ? adjustElement : undefined}
+              />
+            )}
             {overrideWarning && <div className="error" style={{ marginTop: 10 }}>⚠️ {overrideWarning}</div>}
             {price.sections.length === 0 && <p className="muted">No priced lines yet.</p>}
             {price.sections.map((sec, si) => {
@@ -6102,7 +6821,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
                       <span
                         className="pill"
                         style={{ marginLeft: 8, background: 'var(--warn-bg, #fef3c7)', color: 'var(--warn-fg, #92400e)' }}
-                        title={`Override: computed ${cur} ${Number(ov.originalValue).toLocaleString()} → ${cur} ${Number(ov.overrideValue).toLocaleString()}\nBy ${ov.createdBy?.name ?? 'unknown'}${ov.reason ? `\nReason: ${ov.reason}` : ''}`}
+                        title={`Override: computed ${cur} ${dollars(ov.originalValue)} → ${cur} ${dollars(ov.overrideValue)}\nBy ${ov.createdBy?.name ?? 'unknown'}${ov.reason ? `\nReason: ${ov.reason}` : ''}`}
                       >
                         🚩 Overridden
                       </span>
@@ -6111,10 +6830,11 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
                   <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     {sec.overridden && sec.computedTotal && (
                       <span className="muted" style={{ textDecoration: 'line-through' }}>
-                        {cur} {Number(sec.computedTotal).toLocaleString()}
+                        {cur} {dollars(sec.computedTotal)}
                       </span>
                     )}
-                    <span>{cur} {Number(sec.total).toLocaleString()}</span>
+                    <span>{cur} {dollars(sec.total)}</span>
+                    <ScreenMarginPill margin={sec.margin} floor={price.totals.marginFloor} />
                     {editable && editOverride !== sec.targetId && (
                       <button
                         className="ghost"
@@ -6153,15 +6873,15 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
                       </tr>
                     </thead>
                     <tbody>
-                      {sec.lines.map((l, li) => (
+                      {(hideZeros ? sec.lines.filter((l) => !isZeroLine(l)) : sec.lines).map((l, li) => (
                         <tr key={li}>
                           <td>{l.label}</td>
                           <td className="muted">{l.category ?? '—'}</td>
                           <td className="cell-num">{l.qty}</td>
                           {price.costVisible && (
-                            <td className="cell-num">{cur} {Number(l.cost ?? 0).toLocaleString()}</td>
+                            <td className="cell-num">{cur} {dollars(l.cost ?? 0)}</td>
                           )}
-                          <td className="cell-num">{cur} {Number(l.sell ?? 0).toLocaleString()}</td>
+                          <td className="cell-num">{cur} {dollars(l.sell ?? 0)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -6188,7 +6908,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
                           <td className="muted">{l.tier}</td>
                           <td className="cell-num">{l.qty}</td>
                           <td>{l.isInteractive ? 'Yes' : 'No'}</td>
-                          <td className="cell-num">{cur} {Number(l.annual).toLocaleString()}</td>
+                          <td className="cell-num">{cur} {dollars(l.annual)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -6197,20 +6917,20 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
               </div>
             )}
             <div className="totals">
-              <div className="stat"><div className="label">Equipment</div><div className="value">{cur} {Number(price.totals.equipment).toLocaleString()}</div></div>
-              <div className="stat"><div className="label">Services</div><div className="value">{cur} {Number(price.totals.services).toLocaleString()}</div></div>
-              <div className="stat"><div className="label">Recurring / yr</div><div className="value">{cur} {Number(price.totals.recurring).toLocaleString()}</div></div>
+              <div className="stat"><div className="label">Equipment</div><div className="value">{cur} {dollars(price.totals.equipment)}</div></div>
+              <div className="stat"><div className="label">Services</div><div className="value">{cur} {dollars(price.totals.services)}</div></div>
+              <div className="stat"><div className="label">Recurring / yr</div><div className="value">{cur} {dollars(price.totals.recurring)}</div></div>
               {price.discount && price.discount.pct > 0 && (
                 <div className="stat">
                   <div className="label">
                     Discount ({(price.discount.pct * 100).toFixed(price.discount.pct * 100 % 1 ? 1 : 0)}% · {price.discount.scope === 'recurring' ? 'per renewal' : 'one-off'})
                   </div>
                   <div className="value" style={{ color: 'var(--danger, #dc2626)' }}>
-                    − {cur} {Number(price.discount.amount).toLocaleString()}
+                    − {cur} {dollars(price.discount.amount)}
                   </div>
                 </div>
               )}
-              <div className="stat"><div className="label">Grand total</div><div className="value">{cur} {Number(price.totals.grandTotal).toLocaleString()}</div></div>
+              <div className="stat"><div className="label">Grand total</div><div className="value">{cur} {dollars(price.totals.grandTotal)}</div></div>
               {price.totals.margin != null && (() => {
                 const margin = Number(price.totals.margin);
                 const floor = price.totals.marginFloor;
@@ -6235,7 +6955,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Documents</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Documents">Documents</h3>
         <div className="row-actions">
           <button onClick={() => downloadFile(`/quotes/${quote.id}/export.pdf`, `quote-${quote.jobReference}.pdf`)}>
             ⬇ Proposal PDF
@@ -6276,7 +6996,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
 
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }}>Files &amp; re-run</h3>
+          <h3 style={{ margin: 0 }} data-section="Files & re-run">Files &amp; re-run</h3>
           {canWrite && (
             <button className="primary" onClick={rerun} disabled={rerunning}>
               {rerunning ? 'Re-running…' : '↻ Re-run'}
@@ -6342,7 +7062,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Proposal text</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Proposal text">Proposal text</h3>
         <p className="muted" style={{ marginTop: 0 }}>
           One item per line. This text flows into the proposal PDF and is captured in version
           snapshots. Empty groups fall back to the standard defaults in the PDF.
@@ -6379,7 +7099,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
       </div>
 
       <div className="card" style={{ borderLeft: '4px solid var(--accent, #6d6bf6)' }}>
-        <h3 style={{ marginTop: 0 }}>Assumptions &amp; risks</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Assumptions & risks">Assumptions &amp; risks</h3>
         <p className="muted" style={{ marginTop: 0 }}>
           Manual register highlighted before finalisation. Assumptions come from the proposal text
           above (Assumptions group); risks are captured here. Both flow into the proposal PDF and the
@@ -6470,7 +7190,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Validation</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Validation">Validation</h3>
         {!validation && <p className="muted">Checking…</p>}
         {validation && validation.screens.length === 0 && validation.anomalies.length === 0 && (
           <p className="muted">No LED screens to validate.</p>
@@ -6599,7 +7319,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
         );
         return (
           <div className="card">
-            <h3 style={{ marginTop: 0 }}>Review &amp; approval</h3>
+            <h3 style={{ marginTop: 0 }} data-section="Review & approval">Review &amp; approval</h3>
             <p className="muted" style={{ marginTop: 0 }}>
               BR-001: a quote must pass a technical review then a commercial review before it can be issued.
               Approvals count only for the current revision (v{quote.lockVersion}).
@@ -6635,7 +7355,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
               </div>
             )}
 
-            <h3 style={{ margin: '18px 0 0' }}>Workflow</h3>
+            <h3 style={{ margin: '18px 0 0' }} data-section="Workflow">Workflow</h3>
             <div className="row-actions">
               <button onClick={() => setStatus('in_review')}>Send to review</button>
               <button onClick={() => setStatus('technical_review')}>Start technical review</button>
@@ -6674,7 +7394,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
 
       <div className="card">
         <div className="topbar">
-          <h3 style={{ margin: 0 }}>Versions</h3>
+          <h3 style={{ margin: 0 }} data-section="Versions">Versions</h3>
           <button className="primary" onClick={saveVersion}>＋ Save version</button>
         </div>
         {versions.length === 0 && <p className="muted">No saved versions yet.</p>}
@@ -6689,7 +7409,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
                   <tr key={v.revisionNo}>
                     <td>v{v.revisionNo}{v.restoredFrom ? ` (↺ from v${v.restoredFrom})` : ''}</td>
                     <td>{v.label ?? '—'}</td>
-                    <td className="cell-num">{cur} {Number(v.grandTotal ?? 0).toLocaleString()}</td>
+                    <td className="cell-num">{cur} {dollars(v.grandTotal ?? 0)}</td>
                     <td className="muted">{v.createdBy?.name ?? '—'}</td>
                     <td className="actions">
                       <button className="ghost" onClick={() => viewVersion(v.revisionNo)} disabled={versionViewBusy === v.revisionNo}>
@@ -6708,7 +7428,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
       {versionView && <VersionViewModal view={versionView} cur={cur} onClose={() => setVersionView(null)} />}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Compare versions</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Compare versions">Compare versions</h3>
         {versions.length < 2 && (
           <p className="muted">Save at least two versions to compare them.</p>
         )}
@@ -6789,7 +7509,7 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>Change history</h3>
+        <h3 style={{ marginTop: 0 }} data-section="Change history">Change history</h3>
         {audit.length === 0 && <p className="muted">No history yet.</p>}
         {audit.slice(0, 30).map((a) => (
           <div className="audit-line" key={a.id}>
