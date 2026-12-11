@@ -68,8 +68,9 @@ export const validateScreen = (input: ValidationInput): ValidationFinding[] => {
   } else if (input.pixelPitchMm < GOB_PITCH_THRESHOLD && !input.gobSelected) {
     findings.push({
       rule: 'GOB_REQUIRED',
-      severity: 'error',
-      message: `Pitch ${input.pixelPitchMm}mm is below ${GOB_PITCH_THRESHOLD}mm — GOB protective coating is required.`,
+      // Feedback #22 — GOB is a manual choice, so this recommends it rather than blocking approval.
+      severity: 'warning',
+      message: `Pitch ${input.pixelPitchMm}mm is below ${GOB_PITCH_THRESHOLD}mm — GOB protective coating is recommended.`,
     });
   }
 

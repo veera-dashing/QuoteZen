@@ -92,7 +92,12 @@ const ledScreenToInput = (
     pixelPitchMm: pitch,
     // A product whose price already includes GOB satisfies the fine-pitch GOB requirement on its own.
     // GOB counts only when the product includes it, or a GOB option other than "No GOB" is chosen (gob.ts).
-    gobSelected: screen.ledProduct?.gobIncluded === true || gobOptionProtects(screen.gob),
+    // COB panels are resin-sealed, and the "Protective coating" add-on is GOB on an SMD panel (#22 / #34).
+    gobSelected:
+      screen.ledProduct?.gobIncluded === true ||
+      screen.ledProduct?.isCob === true ||
+      gobOptionProtects(screen.gob) ||
+      /protective/i.test(screen.coating?.name ?? ''),
     totalPixels: screen.totalPixels != null ? Number(screen.totalPixels) : null,
     controllerSelected,
     controllerMaxPixels,

@@ -47,8 +47,15 @@ export const matchesServiceType = (raw: string | null | undefined, want: Service
 export const moduleTypeOf = (p: { isCob?: boolean | null; gobIncluded?: boolean | null }): Exclude<ModuleType, 'any'> =>
   p.isCob ? 'cob' : p.gobIncluded ? 'gob' : 'smd';
 
-export const matchesModuleType = (p: { isCob?: boolean | null; gobIncluded?: boolean | null }, want: ModuleType): boolean =>
-  want === 'any' || moduleTypeOf(p) === want;
+/**
+ * Does a panel suit the chosen module type? "GOB" also accepts a standard SMD panel, because GOB can be
+ * added to it as the protective-coating option (the form ticks it); COB is never GOB.
+ */
+export const matchesModuleType = (p: { isCob?: boolean | null; gobIncluded?: boolean | null }, want: ModuleType): boolean => {
+  if (want === 'any') return true;
+  const kind = moduleTypeOf(p);
+  return want === 'gob' ? kind === 'gob' || kind === 'smd' : kind === want;
+};
 
 /** Is a build of width × height within the tolerance of the required ratio (width ÷ height)? */
 export const ratioWithin = (
