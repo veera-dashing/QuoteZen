@@ -74,7 +74,13 @@ describe('versioning & snapshots', () => {
     expect(rb.statusCode).toBe(201);
     expect(rb.json().revisionNo).toBe(3);
     expect(rb.json().restoredFrom).toBe(1);
-  }, 120_000);
+    // Every saved column comes back — including the BigInt pixel count (stored as a string in the snapshot).
+    const before = (v1.json() as { snapshot?: { ledScreens?: Array<{ totalPixels: string | null }> } }).snapshot;
+    const restored = await prisma.quoteLedScreen.findMany({ where: { quoteId: BigInt(id) } });
+    expect(restored).toHaveLength(1);
+    expect(restored[0]!.totalPixels).not.toBeNull();
+    if (before?.ledScreens?.[0]) expect(String(restored[0]!.totalPixels)).toBe(String(before.ledScreens[0].totalPixels));
+  }, 300_000);
 });
 
 describe('margin guardrail (Z3 two-tier)', () => {

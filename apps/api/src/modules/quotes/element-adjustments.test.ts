@@ -130,4 +130,18 @@ describe('element price adjustments (#44)', () => {
     expect((await adjust(viewer, { frame: -1 })).statusCode).toBe(403);
     expect((await adjust(admin, { bogus: -1 })).statusCode).toBe(422);
   }, 300_000);
+
+  it('will not take a screen below $0, and shows adjustments on the BOM and solution summary', async () => {
+    const total = Number(ledSection(await price()).total);
+    const tooBig = await adjust(admin, { other: -(total + 1000) });
+    expect(tooBig.statusCode).toBe(422);
+    expect(ledSection(await price()).adjustments).toEqual({}); // nothing saved
+
+    expect((await adjust(admin, { frame: -100 })).statusCode).toBe(200);
+    const bom = (await app.inject({ method: 'GET', url: `/quotes/${quoteId}/bom`, headers: bearer(admin) })).json() as Array<{ screenId: string; adjustments: Record<string, number> }>;
+    expect(bom.find((b) => b.screenId === ledId)?.adjustments).toEqual({ frame: -100 });
+    const summary = (await app.inject({ method: 'GET', url: `/quotes/${quoteId}/solution-summary`, headers: bearer(admin) })).json() as { screens: Array<{ priceAdjustments: Record<string, number> }> };
+    expect(summary.screens[0]?.priceAdjustments).toEqual({ frame: -100 });
+    expect((await adjust(admin, { frame: null })).statusCode).toBe(200);
+  }, 300_000);
 });

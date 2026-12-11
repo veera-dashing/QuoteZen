@@ -185,6 +185,8 @@ export interface ConfigureInput {
   allowCutCabinets?: boolean;
   /** #16 — required aspect ratio (width ÷ height); builds must land within ±3% of it. */
   requiredRatio?: number;
+  /** #30 — one shared controller drives this many screens, so it must cover all their pixels / ports. */
+  controllerScreens?: number;
 }
 
 export const configureForQuote = async (
@@ -336,8 +338,9 @@ export const configureForQuote = async (
     // (MCTRL300 → MCTRL700) with enough pixels AND ports; other types only when no Standard fits.
     // Pure + deterministic (packages/calc), so the same option always yields the same pick.
     const pixels = buffered.resolutionWpx * buffered.resolutionHpx;
-    const pick = selectController(pixels, controllerSpecs, {
-      portsNeeded: controllerPortsNeeded({ model: buffered.model, widthMm: buffered.widthMm, pixels }),
+    const sharedBy = Math.max(1, input.controllerScreens ?? 1); // #30 — one controller for N screens
+    const pick = selectController(pixels * sharedBy, controllerSpecs, {
+      portsNeeded: controllerPortsNeeded({ model: buffered.model, widthMm: buffered.widthMm, pixels }) * sharedBy,
       preferType: 'Standard',
     });
     within.push({
@@ -1203,11 +1206,21 @@ export const priceLedCandidates = async (
 ): Promise<{ prices: CandidatePrice[] }> => {
   const quote = await getQuote(quoteId);
   const qty = body.screen.qty ?? 1;
-  const cob = await prisma.ledProduct.findMany({
-    where: { id: { in: body.candidates.map((c) => BigInt(c.productId)) }, isCob: true },
-    select: { id: true },
+  const candidateProducts = await prisma.ledProduct.findMany({
+    where: { id: { in: body.candidates.map((c) => BigInt(c.productId)) } },
+    select: { id: true, isCob: true, gobIncluded: true },
   });
-  const cobIds = new Set(cob.map((p) => p.id.toString()));
+  const cobIds = new Set(candidateProducts.filter((p) => p.isCob).map((p) => p.id.toString()));
+  // Feedback #22 — Module type "GOB" on a standard SMD panel adds the protective coating when the panel
+  // is picked, so price those candidates WITH it (otherwise the price jumps on Select).
+  const smdIds = new Set(candidateProducts.filter((p) => !p.isCob && !p.gobIncluded).map((p) => p.id.toString()));
+  const gobCoating =
+    body.screen.moduleType === 'gob' && body.screen.coatingId == null
+      ? await prisma.coatingOption.findFirst({
+          where: { name: { equals: 'Protective coating', mode: 'insensitive' }, deprecated: false },
+          select: { id: true },
+        })
+      : null;
   const otherComponents = body.screen.components.filter((c) => c.componentType !== 'controller');
 
   const priceOne = async (c: LedCandidatePriceInput['candidates'][number]): Promise<CandidatePrice> => {
@@ -1220,6 +1233,7 @@ export const priceLedCandidates = async (
         ? [{ componentType: 'controller', controllerId: c.controllerId, qty: c.controllerCount ?? 1 }, ...otherComponents]
         : otherComponents,
       ...(cobIds.has(base.productId) ? { coatingId: undefined } : {}),
+      ...(gobCoating && smdIds.has(base.productId) ? { coatingId: Number(gobCoating.id) } : {}),
     };
     try {
       const { unitSell } = await computeLedScreenPricing(quote, input);
@@ -2104,8 +2118,13 @@ export const updateLcdScreen = async (
   input: LcdScreenInput,
 ) => {
   const quote = await getQuote(quoteId);
-  const screen = await prisma.quoteLcdScreen.findFirst({ where: { id: screenId, quoteId } });
+  const screen = await prisma.quoteLcdScreen.findFirst({ where: { id: screenId, quoteId }, include: { items: true } });
   if (!screen) throw notFound('LCD screen', screenId.toString());
+  // Per-line discounts survive a re-edit / re-price: matched by item type + description.
+  const lcdLineKey = (t: string, desc: string | null | undefined) => `${t}:${desc ?? ''}`;
+  const keptLcdDiscounts = new Map(
+    screen.items.filter((i) => i.discountPct != null).map((i) => [lcdLineKey(i.itemType, i.description), i.discountPct]),
+  );
 
   const { resolved, priceScreenMediaplayer, priceBracketShroud, priceServices, priceTotal } =
     await computeLcdScreenPricing(input, (await resolveHourlyUplift(quote)).rate);
@@ -2155,6 +2174,7 @@ export const updateLcdScreen = async (
             qty: r.qty,
             unitCost: r.unitCost.toString(),
             unitSell: r.unitSell.toString(),
+            discountPct: keptLcdDiscounts.get(lcdLineKey(r.itemType, r.description)) ?? null,
           })),
         },
       },
@@ -2304,3 +2324,52 @@ export const deleteLicence = async (userId: bigint, quoteId: bigint, licenceId: 
 };
 
 export { dec };
+
+/**
+ * Feedback #2 — the site postcode / location sets the regional labour uplift, which is priced into
+ * each screen when it is saved. When either changes on the quote, re-price every screen so the new
+ * uplift applies (each through its normal re-edit path, which keeps per-line discounts).
+ */
+export const repriceScreensForSite = async (userId: bigint, quoteId: bigint): Promise<void> => {
+  const quote = await getQuote(quoteId);
+  for (const s of quote.ledScreens) await updateLedScreen(userId, quoteId, s.id, {});
+  const num = (v: unknown): number | undefined => (v == null ? undefined : Number(v));
+  const str = (v: string | null): string | undefined => v ?? undefined;
+  for (const s of quote.lcdScreens) {
+    await updateLcdScreen(userId, quoteId, s.id, {
+      screenName: str(s.screenName),
+      orientation: (s.orientation as 'P' | 'L' | null) ?? undefined,
+      displayId: num(s.displayId),
+      installMethodId: num(s.installMethodId),
+      serviceHoursId: num(s.serviceHoursId),
+      warrantyId: num(s.warrantyId),
+      recessDepthMm: num(s.recessDepthMm),
+      sunExposure: str(s.sunExposure),
+      wallSubstrate: str(s.wallSubstrate),
+      controllerLocation: str(s.controllerLocation),
+      spaceAroundScreenMm: num(s.spaceAroundScreenMm),
+      spaceTopMm: num(s.spaceTopMm),
+      spaceBottomMm: num(s.spaceBottomMm),
+      spaceLeftMm: num(s.spaceLeftMm),
+      spaceRightMm: num(s.spaceRightMm),
+      airsideLandside: str(s.airsideLandside),
+      sharedDevicePlayers: num(s.sharedDevicePlayers),
+      sharedDeviceScreens: num(s.sharedDeviceScreens),
+      requiresAndroid: s.requiresAndroid ?? undefined,
+      maxDepthMm: num(s.maxDepthMm),
+      needsPc: s.needsPc ?? undefined,
+      needsHardDrive: s.needsHardDrive ?? undefined,
+      brightnessNits: num(s.brightnessNits),
+      dutyCycle: str(s.dutyCycle),
+      preferredBrand: str(s.preferredBrand),
+      items: s.items.map((i) => ({
+        displayId: num(i.displayId),
+        itemType: i.itemType as LcdScreenInput['items'][number]['itemType'],
+        description: str(i.description),
+        qty: Number(i.qty),
+        unitCost: i.unitCost != null ? i.unitCost.toString() : undefined,
+        unitSell: i.unitSell != null ? i.unitSell.toString() : undefined,
+      })),
+    });
+  }
+};

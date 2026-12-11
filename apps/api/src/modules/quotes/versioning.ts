@@ -314,6 +314,8 @@ type SnapScreen = SnapRow & { components?: SnapRow[]; costBreakdown?: SnapRow[] 
  * Prisma's field list) except the row id, its parent link and timestamps. Ids / FKs come back as
  * BigInt; a JSON column that was null is written as DbNull.
  */
+/** Non-id BigInt columns — the snapshot stores them as strings. */
+const BIGINT_FIELDS = new Set(['totalPixels']);
 const restoreColumns = (
   row: Record<string, unknown>,
   fieldEnum: Record<string, string>,
@@ -325,7 +327,7 @@ const restoreColumns = (
     if (f === 'id' || f === 'createdAt' || f === 'updatedAt' || skip.includes(f) || !(f in row)) continue;
     const v = row[f];
     if (jsonFields.includes(f)) out[f] = v == null ? Prisma.DbNull : v;
-    else if (v != null && /Id$/.test(f)) out[f] = BigInt(v as string);
+    else if (v != null && (/Id$/.test(f) || BIGINT_FIELDS.has(f))) out[f] = BigInt(v as string);
     else out[f] = v;
   }
   return out;

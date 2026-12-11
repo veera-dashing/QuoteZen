@@ -42,6 +42,7 @@ export default function QuotesLayout({ children }: { children: ReactNode }) {
           <ChangePasswordButton />
           <button
             className="ghost"
+            data-unsaved-guard
             onClick={() => {
               clearToken();
               router.replace('/login');

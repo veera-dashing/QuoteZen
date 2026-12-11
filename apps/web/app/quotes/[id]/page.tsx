@@ -678,7 +678,7 @@ function DetailsStep({ quote, part, onChange }: { quote: Quote | null; part: 'cu
     quote?.tenureMonths != null ? String(quote.tenureMonths) : '',
   );
   const [clientMustHaves, setClientMustHaves] = useState(quote?.clientMustHaves ?? '');
-  const [needsSolutionsEngineer, setNeedsSolutionsEngineer] = useState<boolean>(quote?.needsSolutionsEngineer ?? false);
+  // #12 — the "needs a solutions engineer" question is hidden; its stored value is left as it is.
   // Intake form v2 — account exec and space around screen.
   const [accountExec, setAccountExec] = useState(quote?.accountExec ?? '');
   const isAdmin = getRole() === 'admin';
@@ -819,12 +819,12 @@ function DetailsStep({ quote, part, onChange }: { quote: Quote | null; part: 'cu
       // AA5 — software/hardware dependency intake fields (null clears).
       mediaPlayerSupply: mediaPlayerSupply || null,
       storeSizeSqm: storeSizeSqm.trim() === '' ? null : Number(storeSizeSqm),
-      // AA6a — commercial intake fields (null clears; needsSolutionsEngineer is a boolean flag).
+      // AA6a — commercial intake fields (null clears).
       priceSensitivity: priceSensitivity || null,
       budgetAud: budgetAud.trim() === '' ? null : Number(budgetAud),
       tenureMonths: tenureMonths.trim() === '' ? null : Number(tenureMonths),
       clientMustHaves: clientMustHaves.trim() ? clientMustHaves.trim() : null,
-      needsSolutionsEngineer,
+      // #12 — the hidden solutions-engineer flag is not sent (a hidden "No" would overwrite a stored Yes).
       // Intake form v2 — account exec and space around screen.
       accountExec: accountExec.trim() || null,
       // discountPct / discountNote / discountScope are deliberately NOT sent: they are owned by the
@@ -858,7 +858,7 @@ function DetailsStep({ quote, part, onChange }: { quote: Quote | null; part: 'cu
     } finally {
       setBusy(false);
     }
-  }, [isNew, router, quote, jobReference, currencyCode, clientId, locationId, selectedViewers, requestedShippingDate, siteAddress, sitePostcode, projectNotes, airsideLandside, mediaPlayerSupply, storeSizeSqm, priceSensitivity, budgetAud, tenureMonths, clientMustHaves, needsSolutionsEngineer, accountExec, onChange]);
+  }, [isNew, router, quote, jobReference, currencyCode, clientId, locationId, selectedViewers, requestedShippingDate, siteAddress, sitePostcode, projectNotes, airsideLandside, mediaPlayerSupply, storeSizeSqm, priceSensitivity, budgetAud, tenureMonths, clientMustHaves, accountExec, onChange]);
 
   const save = persist;
 
@@ -1042,10 +1042,11 @@ function DetailsStep({ quote, part, onChange }: { quote: Quote | null; part: 'cu
         </div>
         <div>
           {/* A postcode listed in Reference data → Regional Uplifts uses that hourly uplift instead of
-              the location's. Applies to screens added or re-saved after the postcode is set. */}
+              the location's. Changing it re-prices the screens already on the quote. */}
           <label>Site postcode</label>
           <input value={sitePostcode} maxLength={10} inputMode="numeric" onChange={(e) => { setSitePostcode(e.target.value); setDirty(true); }} placeholder="e.g. 3030" />
-          <div className="muted" style={{ fontSize: 12 }}>Sets the regional labour uplift, if this postcode is listed.</div>
+          <div className="muted" style={{ fontSize: 12 }}>Sets the regional labour uplift, if this postcode is listed. Changing it re-prices the screens.</div>
+          <SuburbSearch onPick={(pc) => { setSitePostcode(pc); setDirty(true); }} />
         </div>
         {/* No discount field here at all — it belongs to the Review step, applied against the final
             figure. The sidebar's Discount section still shows the effective rate at every stage. */}
@@ -1402,6 +1403,42 @@ const draftTime = (iso: string): string => {
 /** Feedback #37 — space around a screen: one value for all sides, or each side separately. */
 type SpaceSides = { same: boolean; top: string; bottom: string; left: string; right: string };
 const numStr = (v: number | null | undefined) => (v != null ? String(v) : '');
+/**
+ * Feedback #2 — find a postcode by suburb: searches the Regional Uplifts list (locality / state /
+ * postcode) and fills the postcode in. Only listed postcodes carry an uplift, so only they are offered.
+ */
+function SuburbSearch({ onPick }: { onPick: (postcode: string) => void }) {
+  const [q, setQ] = useState('');
+  const [rows, setRows] = useState<Array<{ id: string; postcode: string; locality: string | null; state: string | null; hourlyUplift: string }>>([]);
+  useEffect(() => {
+    const term = q.trim();
+    if (term.length < 2) { setRows([]); return; }
+    let cancelled = false;
+    const t = setTimeout(() => {
+      api<{ rows: typeof rows }>(`/admin/regional-uplifts?q=${encodeURIComponent(term)}&take=8&activeOnly=true`)
+        .then((r) => { if (!cancelled) setRows(r.rows); })
+        .catch(() => { if (!cancelled) setRows([]); });
+    }, 300);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [q]);
+  return (
+    <div style={{ marginTop: 6 }}>
+      <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Find by suburb, e.g. Werribee" style={{ fontSize: 13 }} />
+      {q.trim().length >= 2 && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+          {rows.length === 0 && <span className="muted" style={{ fontSize: 12 }}>No listed suburb matches — no regional uplift applies.</span>}
+          {rows.map((r) => (
+            <button key={r.id} type="button" className="ghost" style={{ fontSize: 12, padding: '2px 8px' }}
+              onClick={() => { onPick(r.postcode); setQ(''); }}>
+              {[r.locality, r.state].filter(Boolean).join(' ')} {r.postcode} (+${dollars(r.hourlyUplift)}/h)
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function initSpaceSides(s?: { spaceTopMm?: number | null; spaceBottomMm?: number | null; spaceLeftMm?: number | null; spaceRightMm?: number | null } | null): SpaceSides {
   const top = numStr(s?.spaceTopMm), bottom = numStr(s?.spaceBottomMm), left = numStr(s?.spaceLeftMm), right = numStr(s?.spaceRightMm);
   return { same: !(top || bottom || left || right), top, bottom, left, right };
@@ -1469,6 +1506,9 @@ interface LedScreenDraft {
   spaceSides?: SpaceSides; airsideLandside?: string;
   frameNote: string; serviceDescriptionSuffix: string;
   flatnessRequired: boolean;
+  // Optional so drafts saved before these fields existed still restore.
+  serviceType?: 'either' | 'front' | 'rear'; moduleType?: 'any' | 'smd' | 'gob' | 'cob'; allowCut?: boolean;
+  labourHoursOverride?: string; sharedController?: boolean;
 }
 
 // T3: human "Size" indicator for a config — under/exact/over with the signed % delta vs the opening.
@@ -1508,7 +1548,8 @@ function withinBand<T extends Pick<ConfigOption, 'sizeMode' | 'toleranceBand'>>(
 type ConfigSortKey =
   | 'model' | 'manufacturerName' | 'leadTimeDays' | 'size' | 'sizeDeltaPct'
   | 'toleranceBand' | 'resolution' | 'ratioLabel' | 'fillPercent' | 'cabinetCount'
-  | 'cutCabinetSuggested' | 'confidence' | 'pixelPitchMm' | 'modelPriority';
+  | 'cutCabinetSuggested' | 'confidence' | 'pixelPitchMm' | 'modelPriority'
+  | 'installedPrice'; // #27 — from the live candidate prices, not the option itself
 
 // The human header labels shown in the table (also used as the clickable sort targets).
 const CONFIG_COLUMNS: Array<{ key: ConfigSortKey; label: string; num?: boolean }> = [
@@ -1575,20 +1616,26 @@ function configSortValue(o: ConfigOption, key: ConfigSortKey): number | string |
     case 'cabinetCount': return o.cabinetCount;
     case 'cutCabinetSuggested': return o.cutCabinetSuggested ? 1 : 0;
     case 'confidence': return o.confidence;
+    case 'installedPrice': return null; // sorted with the price lookup in sortConfigs
     default: return null;
   }
 }
 
 // U9: sort a copy of the rows by key/direction. Nulls always sort last (regardless of direction);
 // falls back to a stable no-op when key is null (preserves the server's manufacturer-priority order).
-function sortConfigs(rows: ConfigOption[], key: ConfigSortKey | null, dir: 'asc' | 'desc'): ConfigOption[] {
+function sortConfigs(
+  rows: ConfigOption[],
+  key: ConfigSortKey | null,
+  dir: 'asc' | 'desc',
+  priceOf?: (o: ConfigOption) => number | null,
+): ConfigOption[] {
   if (key === null) return rows;
   const mult = dir === 'asc' ? 1 : -1;
   return rows
     .map((o, i) => ({ o, i }))
     .sort((a, b) => {
-      const va = configSortValue(a.o, key);
-      const vb = configSortValue(b.o, key);
+      const va = key === 'installedPrice' ? (priceOf?.(a.o) ?? null) : configSortValue(a.o, key);
+      const vb = key === 'installedPrice' ? (priceOf?.(b.o) ?? null) : configSortValue(b.o, key);
       if (va === null && vb === null) return a.i - b.i;
       if (va === null) return 1; // nulls last
       if (vb === null) return -1;
@@ -2022,6 +2069,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     spaceAroundScreenMm, sharedDevicePlayers, sharedDeviceScreens, spaceSides, airsideLandside,
     frameNote, serviceDescriptionSuffix,
     flatnessRequired,
+    serviceType, moduleType, allowCut, labourHoursOverride, sharedController,
   });
 
   const saveDraft = () => {
@@ -2046,6 +2094,11 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     setSharedDevicePlayers(d.sharedDevicePlayers); setSharedDeviceScreens(d.sharedDeviceScreens);
     setFrameNote(d.frameNote); setServiceDescriptionSuffix(d.serviceDescriptionSuffix);
     setFlatnessRequired(d.flatnessRequired);
+    if (d.serviceType) setServiceType(d.serviceType);
+    if (d.moduleType) setModuleType(d.moduleType);
+    if (d.allowCut != null) setAllowCut(d.allowCut);
+    if (d.labourHoursOverride != null) setLabourHoursOverride(d.labourHoursOverride);
+    if (d.sharedController != null) setSharedController(d.sharedController);
     setPendingDraft(null);
   };
 
@@ -2190,6 +2243,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
     moduleType,
     allowCutCabinets: allowCut,
     ...(requiredRatio ? { requiredRatio } : {}),
+    // #30 — a shared controller drives every screen on this row, so size it for all of them.
+    ...(sharedController && priceQty > 1 ? { controllerScreens: priceQty } : {}),
   });
   // Orientation is no longer asked for an LED screen (feedback #15) — it follows the dimensions.
   const ledOrientation = Number(w) > 0 && Number(h) > 0 ? (Number(w) >= Number(h) ? 'Landscape' : 'Portrait') : orientation;
@@ -2459,6 +2514,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       setBackCover(false);
       setRecessDepthMm('');
       setFrameNote('');
+      // #37 / #6 — space and airside are per screen: the next screen starts blank.
+      setSpaceAroundScreenMm(''); setSpaceSides(initSpaceSides(null)); setAirsideLandside('');
       setServiceDescriptionSuffix('');
       setIntake({
         environment: 'Indoor',
@@ -2575,7 +2632,7 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   if (options) {
     const banded = withinBand(options, selectedBand);
     const q = configSearch.trim().toLowerCase();
-    shownCandidates.push(...sortConfigs(q ? banded.filter((o) => configMatches(o, q)) : banded, sortKey, sortDir).slice(0, 50));
+    shownCandidates.push(...sortConfigs(q ? banded.filter((o) => configMatches(o, q)) : banded, sortKey === 'installedPrice' ? null : sortKey, sortDir).slice(0, 50));
   }
   if (tiers) shownCandidates.push(...withinBand(tiers, selectedBand));
   const uniqueCandidates = [...new Map(shownCandidates.map((o) => [candKey(o.productId, o.rotated), o])).values()].slice(0, 60);
@@ -3480,8 +3537,8 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                 </p>
               )}
               <p className="muted">
-                Prices shown are the LED <strong>supply</strong> figure (panel material) for a like-for-like
-                comparison; install, frame and components are added when you place the screen.
+                <strong>Installed price</strong> is per screen with the freight, metalwork, installation and
+                extras chosen above, before any quote discount. Supply sell is the LED panels alone.
               </p>
               <div className="tier-grid">
                 {shownTiers.map((t) => {
@@ -3629,7 +3686,10 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         const banded = withinBand(options, selectedBand);
         const q = configSearch.trim().toLowerCase();
         const searched = q ? banded.filter((o) => configMatches(o, q)) : banded;
-        const shownOptions = sortConfigs(searched, sortKey, sortDir);
+        const shownOptions = sortConfigs(searched, sortKey, sortDir, (o) => {
+          const p = candidatePrices[candKey(o.productId, o.rotated)]?.unitSell;
+          return p ? Number(p) : null;
+        });
         const capped = shownOptions.slice(0, CONFIG_CAP);
         return (
         <div className="card">
@@ -3678,8 +3738,13 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
                       Product{sortKey === 'model' ? (sortDir === 'asc' ? ' ▲' : ' ▼') : ''}
                     </th>
                     <th style={{ whiteSpace: 'nowrap' }}>Action</th>
-                    <th className="cell-num" style={{ whiteSpace: 'nowrap' }} title="Per screen, with the freight, metalwork, installation and extras chosen above — before any quote discount">
-                      Installed price
+                    <th
+                      className="cell-num"
+                      onClick={() => toggleSort('installedPrice')}
+                      style={{ whiteSpace: 'nowrap', cursor: 'pointer', userSelect: 'none' }}
+                      title="Per screen, with the freight, metalwork, installation and extras chosen above — before any quote discount. Click to sort"
+                    >
+                      Installed price{sortKey === 'installedPrice' ? (sortDir === 'asc' ? ' ▲' : ' ▼') : ''}
                     </th>
                     {CONFIG_COLUMNS.filter((c) => c.key !== 'model').map((c) => (
                       <th
@@ -3884,8 +3949,18 @@ const displayBrandOf = (r: Opt): string | null => {
   const first = (r.model ?? '').trim().split(/\s+/)[0] ?? '';
   return first && !/\d/.test(first) ? first : null;
 };
+/**
+ * A display's size in inches: the catalogue column, else read from the model ("Videri Canvas 33\"").
+ * Mirrors lcdSizeOf in @quotezen/calc (used by the API's Good/Better/Best ranking).
+ */
+const displaySizeIn = (r: Opt): number | null => {
+  const n = Number(r.sizeInch);
+  if (Number.isFinite(n) && n > 0) return n;
+  const m = /(\d{1,3}(?:\.\d)?)\s*(?:"|''|\s*inch\b)/i.exec(r.model ?? '');
+  return m ? Number(m[1]) : null;
+};
 const LCD_SECTIONS: LcdSectionDef[] = [
-  { key: 'display', title: 'Display', itemType: 'display', catMatch: ['indoor', 'outdoor', 'screen', 'video wall', 'touch', 'stretch', 'smartv', 'videri', 'projector', 'redback', 'high bright', 'all in one'] },
+  { key: 'display', title: 'Display', itemType: 'display', catMatch: ['indoor', 'outdoor', 'screen', 'video wall', 'touch', 'stretch', 'smartv', 'videri', 'redback', 'high bright', 'all in one'] }, // #53 — no projectors
   { key: 'mediaplayer', title: 'Mediaplayer & Peripherals', itemType: 'mediaplayer', catMatch: ['mediaplayer', 'peripheral', 'networking', 'chromecast', 'nexmosphere'] },
   { key: 'bracket', title: 'Bracket & Shroud', itemType: 'bracket', catMatch: ['bracket', 'shroud', 'culpan', 'wall kit'] },
   { key: 'install', title: 'Configuration / Installation', itemType: 'install', catMatch: ['service'], allowManual: true },
@@ -4226,6 +4301,8 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       setScreenName('');
       setRecessDepthMm('');
       setRequiresAndroid(false);
+      // #37 / #6 — space and airside are per screen: the next screen starts blank.
+      setSpaceAroundScreenMm(''); setSpaceSides(initSpaceSides(null)); setAirsideLandside('');
       setMaxDepthMm('');
       setNeedsPc(false);
       setNeedsHardDrive(false);
@@ -4243,6 +4320,87 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
       setBusy(false);
     }
   };
+
+  // One LCD section card (Display, Mediaplayer & Peripherals, Bracket & Shroud, …).
+  const renderLcdSection = (def: LcdSectionDef) => {
+        const opts = catFor(def);
+        const secLines = lines.map((l, i) => ({ l, i })).filter(({ l }) => l.sectionKey === def.key);
+        const subtotal = secLines.reduce((a, { l }) => a + sellOf(l) * l.qty, 0);
+        return (
+          <div className="card" key={def.key}>
+            <h3 style={{ marginTop: 0, display: 'flex', justifyContent: 'space-between' }} data-section={def.title}>
+              <span>{def.title}</span>
+              <span className="muted">{quote.currency?.code} {dollars(subtotal)}</span>
+            </h3>
+            <div className="grid3">
+              <div style={{ gridColumn: 'span 2' }}>
+                <label>Catalog item</label>
+                <SearchSelect value={pick[def.key] ?? ''} onChange={(v) => setPick((p) => ({ ...p, [def.key]: v }))} allowEmpty
+                  placeholder={`Search ${def.title.toLowerCase()}…`}
+                  options={opts.map((d) => ({ value: d.id, label: `${d.model}${d.sell ? ` ($${dollars(d.sell)})` : ''}` }))} />
+              </div>
+              <div>
+                <label>Qty</label>
+                <input type="number" min="1" value={pickQty[def.key] ?? '1'} onChange={(e) => setPickQty((q) => ({ ...q, [def.key]: e.target.value }))} />
+              </div>
+            </div>
+            <div className="step-actions" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <button onClick={() => addCatalog(def)} disabled={!pick[def.key]}>+ Add item</button>
+              {def.allowManual && <button onClick={() => addManual(def)}>+ Manual row</button>}
+              {(LCD_MANUAL_TEMPLATES[def.key] ?? []).map((tpl) => (
+                <button key={tpl.description} onClick={() => addManual(def, tpl)} title={`$${dollars(tpl.unitCost)} cost`}>+ {tpl.description}</button>
+              ))}
+            </div>
+            {secLines.length > 0 && (
+              <div className="list-row muted" style={{ gap: 8, alignItems: 'center', fontSize: 12, fontWeight: 600 }}>
+                <span style={{ flex: 1 }}>Description</span>
+                {isAdmin && <span style={{ width: 90, textAlign: 'right' }}>Cost</span>}
+                <span style={{ width: 90, textAlign: 'right' }}>Sell</span>
+                <span style={{ width: 64, textAlign: 'right' }}>Qty</span>
+                <span style={{ width: 100, textAlign: 'right' }}>Price</span>
+                {isAdmin && <span style={{ width: 64, textAlign: 'right' }}>Margin %</span>}
+                <span style={{ width: 24 }} />
+              </div>
+            )}
+            {secLines.map(({ l, i }) => (
+              <div className="list-row" key={i} style={{ gap: 8, alignItems: 'center' }}>
+                {l.manual ? (
+                  <input style={{ flex: 1 }} value={l.description} placeholder="Description" onChange={(e) => updateLine(i, { description: e.target.value })} />
+                ) : (
+                  <span style={{ flex: 1 }}>{l.description}</span>
+                )}
+                {isAdmin && (
+                  l.manual ? (
+                    <input style={{ width: 90, textAlign: 'right' }} type="number" value={l.unitCost ?? 0} title="Unit cost" onChange={(e) => updateLine(i, { unitCost: Number(e.target.value) })} />
+                  ) : (
+                    <span style={{ width: 90, textAlign: 'right' }}>{dollars(costOf(l))}</span>
+                  )
+                )}
+                <span style={{ width: 90, textAlign: 'right' }}>{dollars(sellOf(l))}</span>
+                <input style={{ width: 64 }} type="number" min="1" value={l.qty} onChange={(e) => updateLine(i, { qty: Number(e.target.value) || 1 })} />
+                <span style={{ width: 100, textAlign: 'right' }}>{quote.currency?.code} {dollars(sellOf(l) * l.qty)}</span>
+                {isAdmin && (
+                  l.manual ? (
+                    <input
+                      style={{ width: 64, textAlign: 'right' }}
+                      type="number"
+                      min={0}
+                      max={99}
+                      step="1"
+                      value={l.margin !== undefined ? l.margin : Math.round(marginOf(l) * 100)}
+                      title="Margin %"
+                      onChange={(e) => updateLine(i, { margin: Number(e.target.value) })}
+                    />
+                  ) : (
+                    <span style={{ width: 64, textAlign: 'right' }}>{(marginOf(l) * 100).toFixed(0)}%</span>
+                  )
+                )}
+                <button onClick={() => removeLine(i)} aria-label="Remove">✕</button>
+              </div>
+            ))}
+          </div>
+        );
+      };
 
   return (
     <div onPointerDownCapture={formDirty.markInteraction} onKeyDownCapture={formDirty.markInteraction}>
@@ -4376,8 +4534,12 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         )}
       </div>
 
+      {/* Feedback #24 / #47 — same order as LED: media player, bracket, installation, labour and fees
+          first; the display is chosen last, so its comparison prices include everything above. */}
+      {LCD_SECTIONS.filter((d) => d.key !== 'display').map(renderLcdSection)}
       {/* AA3b — Good/Better/Best display comparison ("we recommend the Philips, but here's a cheaper option"). */}
       <div className="card">
+        <h3 style={{ marginTop: 0 }} data-section="Choose the display">Choose the display</h3>
         <div className="list-row" style={{ alignItems: 'flex-end', gap: 12, flexWrap: 'wrap' }}>
           <div style={{ maxWidth: 180 }}>
             {/* Feedback #52 — a drop-down of the display sizes actually in the catalogue. */}
@@ -4387,7 +4549,7 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
               onChange={setTargetSizeIn}
               allowEmpty
               placeholder="Any size"
-              options={[...new Set(catalog.map((c) => Number(c.sizeInch)).filter((n) => n > 0))]
+              options={[...new Set(catFor(LCD_SECTIONS[0]!).map(displaySizeIn).filter((n): n is number => n != null && n > 0))]
                 .sort((a, b) => a - b)
                 .map((n) => ({ value: String(n), label: `${n}"` }))}
             />
@@ -4473,85 +4635,7 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
         )}
       </div>
 
-      {LCD_SECTIONS.map((def) => {
-        const opts = catFor(def);
-        const secLines = lines.map((l, i) => ({ l, i })).filter(({ l }) => l.sectionKey === def.key);
-        const subtotal = secLines.reduce((a, { l }) => a + sellOf(l) * l.qty, 0);
-        return (
-          <div className="card" key={def.key}>
-            <h3 style={{ marginTop: 0, display: 'flex', justifyContent: 'space-between' }}>
-              <span>{def.title}</span>
-              <span className="muted">{quote.currency?.code} {dollars(subtotal)}</span>
-            </h3>
-            <div className="grid3">
-              <div style={{ gridColumn: 'span 2' }}>
-                <label>Catalog item</label>
-                <SearchSelect value={pick[def.key] ?? ''} onChange={(v) => setPick((p) => ({ ...p, [def.key]: v }))} allowEmpty
-                  placeholder={`Search ${def.title.toLowerCase()}…`}
-                  options={opts.map((d) => ({ value: d.id, label: `${d.model}${d.sell ? ` ($${dollars(d.sell)})` : ''}` }))} />
-              </div>
-              <div>
-                <label>Qty</label>
-                <input type="number" min="1" value={pickQty[def.key] ?? '1'} onChange={(e) => setPickQty((q) => ({ ...q, [def.key]: e.target.value }))} />
-              </div>
-            </div>
-            <div className="step-actions" style={{ gap: 8, flexWrap: 'wrap' }}>
-              <button onClick={() => addCatalog(def)} disabled={!pick[def.key]}>+ Add item</button>
-              {def.allowManual && <button onClick={() => addManual(def)}>+ Manual row</button>}
-              {(LCD_MANUAL_TEMPLATES[def.key] ?? []).map((tpl) => (
-                <button key={tpl.description} onClick={() => addManual(def, tpl)} title={`$${dollars(tpl.unitCost)} cost`}>+ {tpl.description}</button>
-              ))}
-            </div>
-            {secLines.length > 0 && (
-              <div className="list-row muted" style={{ gap: 8, alignItems: 'center', fontSize: 12, fontWeight: 600 }}>
-                <span style={{ flex: 1 }}>Description</span>
-                {isAdmin && <span style={{ width: 90, textAlign: 'right' }}>Cost</span>}
-                <span style={{ width: 90, textAlign: 'right' }}>Sell</span>
-                <span style={{ width: 64, textAlign: 'right' }}>Qty</span>
-                <span style={{ width: 100, textAlign: 'right' }}>Price</span>
-                {isAdmin && <span style={{ width: 64, textAlign: 'right' }}>Margin %</span>}
-                <span style={{ width: 24 }} />
-              </div>
-            )}
-            {secLines.map(({ l, i }) => (
-              <div className="list-row" key={i} style={{ gap: 8, alignItems: 'center' }}>
-                {l.manual ? (
-                  <input style={{ flex: 1 }} value={l.description} placeholder="Description" onChange={(e) => updateLine(i, { description: e.target.value })} />
-                ) : (
-                  <span style={{ flex: 1 }}>{l.description}</span>
-                )}
-                {isAdmin && (
-                  l.manual ? (
-                    <input style={{ width: 90, textAlign: 'right' }} type="number" value={l.unitCost ?? 0} title="Unit cost" onChange={(e) => updateLine(i, { unitCost: Number(e.target.value) })} />
-                  ) : (
-                    <span style={{ width: 90, textAlign: 'right' }}>{dollars(costOf(l))}</span>
-                  )
-                )}
-                <span style={{ width: 90, textAlign: 'right' }}>{dollars(sellOf(l))}</span>
-                <input style={{ width: 64 }} type="number" min="1" value={l.qty} onChange={(e) => updateLine(i, { qty: Number(e.target.value) || 1 })} />
-                <span style={{ width: 100, textAlign: 'right' }}>{quote.currency?.code} {dollars(sellOf(l) * l.qty)}</span>
-                {isAdmin && (
-                  l.manual ? (
-                    <input
-                      style={{ width: 64, textAlign: 'right' }}
-                      type="number"
-                      min={0}
-                      max={99}
-                      step="1"
-                      value={l.margin !== undefined ? l.margin : Math.round(marginOf(l) * 100)}
-                      title="Margin %"
-                      onChange={(e) => updateLine(i, { margin: Number(e.target.value) })}
-                    />
-                  ) : (
-                    <span style={{ width: 64, textAlign: 'right' }}>{(marginOf(l) * 100).toFixed(0)}%</span>
-                  )
-                )}
-                <button onClick={() => removeLine(i)} aria-label="Remove">✕</button>
-              </div>
-            ))}
-          </div>
-        );
-      })}
+      {LCD_SECTIONS.filter((d) => d.key === 'display').map(renderLcdSection)}
 
       <div className="card">
         <div className="list-row" style={{ fontWeight: 600 }}>
@@ -5586,6 +5670,11 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                     onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
                   />
                 </label>
+                {/* Feedback #67 — Clone is a visible button, not hidden in the ⋯ menu. */}
+                {canWrite && (
+                  <button type="button" className="ghost" style={{ padding: '2px 10px' }} title="Copy this screen and open the copy to edit"
+                    onClick={() => cloneScreen('LED', s.id)}>⧉ Clone</button>
+                )}
                 {screenPrice('led', s.id, s.priceTotal, s.qty)}
                 <RowMenu
                   active={expanded === s.id || bkOpen.has(`led-${s.id}`) || (editing?.type === 'LED' && editing.id === s.id)}
@@ -5596,7 +5685,6 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                       ? ([
                           'divider',
                           { label: '✎ Edit', onClick: () => editGuarded('LED', s.id) },
-                          { label: '⧉ Clone (copy and edit)', onClick: () => cloneScreen('LED', s.id) },
                           { label: '▲ Move up', disabled: i === 0, onClick: () => moveLed(i, -1) },
                           { label: '▼ Move down', disabled: i === quote.ledScreens.length - 1, onClick: () => moveLed(i, 1) },
                           'divider',
@@ -5626,6 +5714,11 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                 {s.display?.sizeInch != null && <span className="muted">{Number(s.display.sizeInch)}&quot;</span>}
               </div>
               <div className="row-actions" style={{ alignItems: 'center' }}>
+                {/* Feedback #67 — Clone is a visible button, not hidden in the ⋯ menu. */}
+                {canWrite && (
+                  <button type="button" className="ghost" style={{ padding: '2px 10px' }} title="Copy this screen and open the copy to edit"
+                    onClick={() => cloneScreen('LCD', s.id)}>⧉ Clone</button>
+                )}
                 {screenPrice('lcd', s.id, s.priceTotal, 1)}
                 <RowMenu
                   active={bkOpen.has(`lcd-${s.id}`) || (editing?.type === 'LCD' && editing.id === s.id)}
@@ -5634,7 +5727,6 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                     ...(canWrite
                       ? ([
                           { label: '✎ Edit', onClick: () => editGuarded('LCD', s.id) },
-                          { label: '⧉ Clone (copy and edit)', onClick: () => cloneScreen('LCD', s.id) },
                         ] as RowMenuItem[])
                       : []),
                   ]}
@@ -5833,6 +5925,7 @@ interface BomScreen {
   description: string;
   components: Array<{ type: string; name: string; qty: number; unitSell: string | null }>;
   costLines: Array<{ label: string; sell: string | null }>;
+  adjustments?: Record<string, number>; // #44 — per unit
 }
 
 interface Version {
@@ -7035,6 +7128,14 @@ function ReviewStep({ quote, onChange }: { quote: Quote; onChange: () => Promise
                     </tbody>
                   </table>
                 </div>
+                {s.adjustments && Object.keys(s.adjustments).length > 0 && (
+                  <p className="muted" style={{ margin: '4px 0 0', fontSize: 12 }}>
+                    Price adjustments (per screen):{' '}
+                    {Object.entries(s.adjustments)
+                      .map(([k, v]) => `${k} ${v < 0 ? '−' : '+'}$${dollars(Math.abs(v))}`)
+                      .join(', ')}
+                  </p>
+                )}
               </div>
             ))}
           </div>

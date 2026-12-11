@@ -121,7 +121,8 @@ export async function api<T = unknown>(
     },
   });
 
-  if (res.status === 401 && typeof window !== 'undefined') sessionExpired();
+  // A 401 only means "session expired" when we sent a session; a wrong password on /login is a plain error.
+  if (res.status === 401 && token && typeof window !== 'undefined') sessionExpired();
   adoptRefreshedToken(res);
 
   if (res.status === 204) return undefined as T;
@@ -147,7 +148,8 @@ export async function uploadFile<T = unknown>(path: string, file: File): Promise
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     body: form,
   });
-  if (res.status === 401 && typeof window !== 'undefined') sessionExpired();
+  // A 401 only means "session expired" when we sent a session; a wrong password on /login is a plain error.
+  if (res.status === 401 && token && typeof window !== 'undefined') sessionExpired();
   adoptRefreshedToken(res);
   const body = await res.json().catch(() => null);
   if (!res.ok) {
