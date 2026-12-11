@@ -9,6 +9,7 @@ import {
   createQuoteSchema,
   lcdScreenSchema,
   lineDiscountSchema,
+  elementAdjustmentsSchema,
   recordReviewSchema,
   listQuotesQuerySchema,
   ledCandidatePriceSchema,
@@ -46,6 +47,7 @@ import {
   recomputeQuote,
   setLcdItemDiscount,
   setLedLineDiscount,
+  setElementAdjustments,
   screenEffectiveSells,
   setOverride,
   updateQuote,
@@ -271,6 +273,16 @@ export const quoteRoutes = async (
     const { discountPct } = parse(lineDiscountSchema, request.body);
     return setLcdItemDiscount(actor(request), id, itemId, discountPct);
   });
+
+  // Feedback #44 — fixed $ adjustments on one element of a screen's price (e.g. metalwork −500).
+  for (const kind of ['led', 'lcd'] as const) {
+    app.put(`/quotes/:id/${kind}-screens/:screenId/adjustments`, write, async (request) => {
+      const { id, screenId } = parse(z.object({ id: z.coerce.bigint(), screenId: z.coerce.bigint() }), request.params);
+      await assertOwnership(id, actor(request));
+      const { adjustments } = parse(elementAdjustmentsSchema, request.body);
+      return setElementAdjustments(actor(request), id, kind, screenId, adjustments);
+    });
+  }
 
   // Conflict / validation engine (P1-15): per-screen findings + can-finalise gate.
   app.get('/quotes/:id/validate', auth, async (request) => {

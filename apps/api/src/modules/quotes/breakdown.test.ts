@@ -20,7 +20,7 @@ describe('ledLineGroup', () => {
     ['services', 'Mediaplayer configuration', 'labour'],
     ['services', 'Project management', 'labour'],
     ['services', 'Install, labour & freight', 'labour'],
-    ['services', 'Engineering', 'other'],
+    ['services', 'Engineering', 'labour'],
     [null, 'Something new', 'other'],
   ])('%s / %s → %s', (category, label, group) => {
     expect(ledLineGroup(category, label)).toBe(group);

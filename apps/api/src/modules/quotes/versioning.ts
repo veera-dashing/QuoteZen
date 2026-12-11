@@ -332,6 +332,7 @@ interface SnapScreen {
   priceFrameTrim?: string | null;
   priceServices?: string | null;
   priceTotal?: string | null;
+  elementAdjustments?: unknown; // Feedback #44
   components?: Array<Record<string, unknown>>;
   costBreakdown?: Array<Record<string, unknown>>;
 }
@@ -383,6 +384,8 @@ export const rollbackToVersion = async (actor: Actor, quoteId: bigint, revisionN
           priceFrameTrim: s.priceFrameTrim ?? null,
           priceServices: s.priceServices ?? null,
           priceTotal: s.priceTotal ?? null,
+          // Feedback #44 — element price adjustments roll back with the screen.
+          ...(s.elementAdjustments ? { elementAdjustments: s.elementAdjustments as Prisma.InputJsonValue } : {}),
           components: {
             create: (s.components ?? []).map((c) => ({
               componentType: c.componentType as never,

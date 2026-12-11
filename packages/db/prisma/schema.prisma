@@ -1131,6 +1131,15 @@ model QuoteLedScreen {
   controllerLocation  String?  @map("controller_location")
   /** Space around THIS screen (mm) — determines whether an articulated bracket is needed. */
   spaceAroundScreenMm Int?     @map("space_around_screen_mm")
+  /** Feedback #37 — space per side (mm) when the sides differ; spaceAroundScreenMm = same on all sides. */
+  spaceTopMm          Int?     @map("space_top_mm")
+  spaceBottomMm       Int?     @map("space_bottom_mm")
+  spaceLeftMm         Int?     @map("space_left_mm")
+  spaceRightMm        Int?     @map("space_right_mm")
+  /** Feedback #6 — airside / landside for THIS screen (airport sites). */
+  airsideLandside     String?  @map("airside_landside")
+  /** Feedback #44 — fixed $ adjustments per element ({ frame: -500 }), PER UNIT, added after pricing. */
+  elementAdjustments  Json?    @map("element_adjustments")
   /** AA5 — shared-device ratio for THIS screen: N players … (paired with sharedDeviceScreens). */
   sharedDevicePlayers Int?     @map("shared_device_players")
   /** AA5 — … per M screens (paired with sharedDevicePlayers). */
@@ -1253,6 +1262,15 @@ model QuoteLcdScreen {
   controllerLocation     String?  @map("controller_location")
   /** Space around THIS screen (mm) — determines whether an articulated bracket is needed. */
   spaceAroundScreenMm    Int?     @map("space_around_screen_mm")
+  /** Feedback #37 — space per side (mm) when the sides differ; spaceAroundScreenMm = same on all sides. */
+  spaceTopMm             Int?     @map("space_top_mm")
+  spaceBottomMm          Int?     @map("space_bottom_mm")
+  spaceLeftMm            Int?     @map("space_left_mm")
+  spaceRightMm           Int?     @map("space_right_mm")
+  /** Feedback #6 — airside / landside for THIS screen (airport sites). */
+  airsideLandside        String?  @map("airside_landside")
+  /** Feedback #44 — fixed $ adjustments per element ({ frame: -500 }), whole screen, added after pricing. */
+  elementAdjustments     Json?    @map("element_adjustments")
   /** AA5 — shared-device ratio for THIS screen: N players … (paired with sharedDeviceScreens). */
   sharedDevicePlayers    Int?     @map("shared_device_players")
   /** AA5 — … per M screens (paired with sharedDevicePlayers). */

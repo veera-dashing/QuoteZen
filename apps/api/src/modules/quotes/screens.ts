@@ -1,4 +1,4 @@
-import { prisma } from '@quotezen/db';
+import { Prisma, prisma } from '@quotezen/db';
 import {
   coatingCost,
   composeScreenTotals,
@@ -1265,6 +1265,11 @@ export const addLedScreen = async (userId: bigint, quoteId: bigint, input: LedSc
         wallSubstrate: input.wallSubstrate ?? null,
         controllerLocation: input.controllerLocation ?? null,
         spaceAroundScreenMm: input.spaceAroundScreenMm ?? null,
+        spaceTopMm: input.spaceTopMm ?? null,
+        spaceBottomMm: input.spaceBottomMm ?? null,
+        spaceLeftMm: input.spaceLeftMm ?? null,
+        spaceRightMm: input.spaceRightMm ?? null,
+        airsideLandside: input.airsideLandside ?? null,
         sharedDevicePlayers: input.sharedDevicePlayers ?? null,
         sharedDeviceScreens: input.sharedDeviceScreens ?? null,
         orientation: input.orientation ?? null,
@@ -1419,6 +1424,13 @@ export const duplicateLedScreen = async (userId: bigint, quoteId: bigint, screen
         wallSubstrate: source.wallSubstrate,
         controllerLocation: source.controllerLocation,
         spaceAroundScreenMm: source.spaceAroundScreenMm,
+        spaceTopMm: source.spaceTopMm,
+        spaceBottomMm: source.spaceBottomMm,
+        spaceLeftMm: source.spaceLeftMm,
+        spaceRightMm: source.spaceRightMm,
+        airsideLandside: source.airsideLandside,
+        // Feedback #44 — the copy keeps the element price adjustments.
+        elementAdjustments: source.elementAdjustments ?? Prisma.DbNull,
         sharedDevicePlayers: source.sharedDevicePlayers,
         sharedDeviceScreens: source.sharedDeviceScreens,
         freightKg: source.freightKg,
@@ -1493,12 +1505,13 @@ export const duplicateLedScreen = async (userId: bigint, quoteId: bigint, screen
 export const duplicateLcdScreen = async (userId: bigint, quoteId: bigint, screenId: bigint) => {
   const source = await prisma.quoteLcdScreen.findFirst({ where: { id: screenId, quoteId }, include: { items: true } });
   if (!source) throw notFound('LCD screen', screenId.toString());
-  const { id: _id, quoteId: _quoteId, items, sortOrder: _sortOrder, screenName, ...columns } = source;
+  const { id: _id, quoteId: _quoteId, items, sortOrder: _sortOrder, screenName, elementAdjustments, ...columns } = source;
   return prisma.$transaction(async (tx) => {
     const maxOrder = await tx.quoteLcdScreen.aggregate({ where: { quoteId }, _max: { sortOrder: true } });
     const created = await tx.quoteLcdScreen.create({
       data: {
         ...columns,
+        elementAdjustments: elementAdjustments ?? Prisma.DbNull, // #44 — JSON null needs DbNull
         quoteId,
         sortOrder: (maxOrder._max.sortOrder ?? -1) + 1,
         screenName: `${screenName ?? 'LCD screen'} (copy)`,
@@ -1743,6 +1756,11 @@ export const updateLedScreenFull = async (
         wallSubstrate: input.wallSubstrate ?? null,
         controllerLocation: input.controllerLocation ?? null,
         spaceAroundScreenMm: input.spaceAroundScreenMm ?? null,
+        spaceTopMm: input.spaceTopMm ?? null,
+        spaceBottomMm: input.spaceBottomMm ?? null,
+        spaceLeftMm: input.spaceLeftMm ?? null,
+        spaceRightMm: input.spaceRightMm ?? null,
+        airsideLandside: input.airsideLandside ?? null,
         sharedDevicePlayers: input.sharedDevicePlayers ?? null,
         sharedDeviceScreens: input.sharedDeviceScreens ?? null,
         orientation: input.orientation ?? null,
@@ -2085,6 +2103,11 @@ export const updateLcdScreen = async (
         wallSubstrate: input.wallSubstrate ?? null,
         controllerLocation: input.controllerLocation ?? null,
         spaceAroundScreenMm: input.spaceAroundScreenMm ?? null,
+        spaceTopMm: input.spaceTopMm ?? null,
+        spaceBottomMm: input.spaceBottomMm ?? null,
+        spaceLeftMm: input.spaceLeftMm ?? null,
+        spaceRightMm: input.spaceRightMm ?? null,
+        airsideLandside: input.airsideLandside ?? null,
         sharedDevicePlayers: input.sharedDevicePlayers ?? null,
         sharedDeviceScreens: input.sharedDeviceScreens ?? null,
         // AA3a — site/requirement fields (descriptive; feed the selection rules, not pricing).
@@ -2174,6 +2197,11 @@ export const addLcdScreen = async (userId: bigint, quoteId: bigint, input: LcdSc
         wallSubstrate: input.wallSubstrate ?? null,
         controllerLocation: input.controllerLocation ?? null,
         spaceAroundScreenMm: input.spaceAroundScreenMm ?? null,
+        spaceTopMm: input.spaceTopMm ?? null,
+        spaceBottomMm: input.spaceBottomMm ?? null,
+        spaceLeftMm: input.spaceLeftMm ?? null,
+        spaceRightMm: input.spaceRightMm ?? null,
+        airsideLandside: input.airsideLandside ?? null,
         sharedDevicePlayers: input.sharedDevicePlayers ?? null,
         sharedDeviceScreens: input.sharedDeviceScreens ?? null,
         // AA3a — site/requirement fields (descriptive; feed the selection rules, not pricing).

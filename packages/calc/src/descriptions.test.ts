@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildLcdOrderList, describeLcdScreen, describeLedScreen } from './descriptions.js';
+import { buildLcdOrderList, describeLcdScreen, describeLedScreen, genericDisplayDescription } from './descriptions.js';
 
 describe('describeLedScreen', () => {
   it('builds a full deterministic description', () => {
@@ -28,6 +28,34 @@ describe('describeLedScreen', () => {
   it('is deterministic (same input → same output)', () => {
     const p = { productModel: 'X', widthMm: 1000, heightMm: 1000 };
     expect(describeLedScreen(p)).toBe(describeLedScreen(p));
+  });
+});
+
+describe('genericDisplayDescription (#60)', () => {
+  it('builds a generic line from the catalogue size + spec text, with no model number', () => {
+    expect(
+      genericDisplayDescription({
+        sizeInch: 32,
+        model: 'Philips 32BDL5050D',
+        description: 'Philips 32BDL5050D (400nit brightness, 4k, 726.5x425.4x65.1mm, 100 VESA, 6kg, 24/7 operation), 3 year',
+      }),
+    ).toBe('32" commercial display, 4K, 400 nits, 24/7 operation');
+  });
+  it('reads the size from the text and spots the display kind', () => {
+    expect(
+      genericDisplayDescription({ model: 'EKAA A Frame (x1) 43" Outdoor IP55 LCD 1800nits, Battery powered' }),
+    ).toBe('43" outdoor display, 1800 nits');
+    expect(
+      genericDisplayDescription({ sizeInch: 46, category: 'Video Wall', model: 'Samsung VM46B-U', description: 'Samsung VM46B-U (500nit brightness, 2k, 3.5mm bezel)' }),
+    ).toBe('46" video wall display, Full HD, 500 nits');
+  });
+  it('names high-brightness panels', () => {
+    expect(
+      genericDisplayDescription({ sizeInch: 55, category: 'High Bright', model: 'Philips 55BDL4002H', description: '(2500nit brightness, 2k, 24/7 operation)' }),
+    ).toBe('55" high-brightness display, Full HD, 2500 nits, 24/7 operation');
+  });
+  it('returns null when neither size nor brightness is known (caller keeps the model)', () => {
+    expect(genericDisplayDescription({ model: 'Videri Licence (12 Months)' })).toBeNull();
   });
 });
 
