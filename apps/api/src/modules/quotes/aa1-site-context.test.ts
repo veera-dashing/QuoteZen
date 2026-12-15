@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { prisma } from '@quotezen/db';
+import { genericDisplayDescription } from '@quotezen/calc';
 import { buildApp } from '../../app.js';
 import { loadConfig } from '../../config.js';
 
@@ -126,6 +127,7 @@ describe('AA1 — site/context intake fields', () => {
         wallSubstrate: 'brick',
         controllerLocation: 'comms room, level 2',
         spaceAroundScreenMm: 50,
+        airsideLandside: 'Airside',
         sharedDevicePlayers: 1,
         sharedDeviceScreens: 4,
       },
@@ -151,7 +153,12 @@ describe('AA1 — site/context intake fields', () => {
         sunExposure: 'None',
         wallSubstrate: 'plasterboard over steel stud',
         controllerLocation: 'behind screen',
-        spaceAroundScreenMm: 120,
+        // Feedback #37 — sides differ, so no single "all sides" value.
+        spaceTopMm: 100,
+        spaceBottomMm: 0,
+        spaceLeftMm: 30,
+        spaceRightMm: 30,
+        airsideLandside: 'Landside',
         items: [{ itemType: 'display', displayId: Number(display!.id), qty: 1 }],
       },
     });
@@ -160,7 +167,8 @@ describe('AA1 — site/context intake fields', () => {
     expect(lcd.json().sunExposure).toBe('None');
     expect(lcd.json().wallSubstrate).toBe('plasterboard over steel stud');
     expect(lcd.json().controllerLocation).toBe('behind screen');
-    expect(lcd.json().spaceAroundScreenMm).toBe(120);
+    expect(lcd.json().spaceTopMm).toBe(100);
+    expect(lcd.json().spaceAroundScreenMm).toBeNull();
 
     // Confirm both persisted (re-read via GET quote).
     const got = await app.inject({ method: 'GET', url: `/quotes/${id}`, headers: auth() });
@@ -171,5 +179,23 @@ describe('AA1 — site/context intake fields', () => {
     expect(q.lcdScreens[0].sunExposure).toBe('None');
     expect(q.ledScreens[0].wallSubstrate).toBe('brick');
     expect(q.lcdScreens[0].wallSubstrate).toBe('plasterboard over steel stud');
+
+    // Feedback #6 + #37 — airside/landside and space are per screen in the PM handoff.
+    const pm = (await app.inject({ method: 'GET', url: `/quotes/${id}/pm-handoff`, headers: auth() })).json();
+    expect(pm.screens[0].airsideLandside).toBe('Airside');
+    expect(pm.screens[0].spaceAroundScreenMm).toBe('50 mm');
+    expect(pm.lcdScreens[0].airsideLandside).toBe('Landside');
+    expect(pm.lcdScreens[0].spaceAroundScreenMm).toBe('top 100 / bottom 0 / left 30 / right 30 mm');
+
+    // Feedback #60 — the client description uses generic wording, not the display's model number.
+    const generic = genericDisplayDescription({ ...display!, sizeInch: display!.sizeInch?.toString() });
+    const descs = (await app.inject({ method: 'GET', url: `/quotes/${id}/descriptions`, headers: auth() })).json() as Array<{ type: string; description: string }>;
+    const lcdDesc = descs.find((x) => x.type === 'lcd')!.description;
+    if (generic) {
+      expect(lcdDesc).toContain(generic);
+      expect(lcdDesc).not.toContain(display!.model);
+    } else {
+      expect(lcdDesc).toContain(display!.model);
+    }
   });
 });

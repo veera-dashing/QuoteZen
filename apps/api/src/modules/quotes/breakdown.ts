@@ -12,13 +12,15 @@
  * Figures are before the quote-level (client) discount, which applies to the up-front total.
  */
 
+// Feedback #68 — order and names follow the wizard sections (#51): Screen · Freight · Metalwork ·
+// Installation · Extras. Media player keeps its own column (it is a separate procurement line).
 export const BREAKDOWN_GROUPS = [
   { key: 'screen', label: 'Screen' },
+  { key: 'freight', label: 'Freight' },
+  { key: 'frame', label: 'Metalwork' },
+  { key: 'labour', label: 'Installation' },
   { key: 'mediaplayer', label: 'Media player' },
-  { key: 'frame', label: 'Frame, trim & bracket' },
-  { key: 'freight', label: 'Freight & delivery' },
-  { key: 'labour', label: 'Labour & install' },
-  { key: 'other', label: 'Other' },
+  { key: 'other', label: 'Extras' },
 ] as const;
 export type BreakdownGroup = (typeof BREAKDOWN_GROUPS)[number]['key'];
 
@@ -31,7 +33,7 @@ export const ledLineGroup = (category: string | null | undefined, label: string)
   if (category === 'services') {
     if (/^install, labour & freight/.test(l)) return 'labour'; // older quotes: one combined line (not split)
     if (/freight|delivery|warehouse/.test(l)) return 'freight';
-    if (/^engineering/.test(l)) return 'other';
+    // Engineering sits under Installation in the wizard (#51), so it is grouped with labour.
     return 'labour'; // install, configuration, PM, consumables, access equipment, rubbish removal…
   }
   if (category === 'frame_trim') return 'frame';
@@ -78,6 +80,8 @@ export interface BreakdownScreenInput {
   qty: number;
   /** The screen's effective EXTENDED sell — what rolls into the totals. */
   effectiveSell: number;
+  /** Feedback #44 — fixed $ element adjustments (extended), already included in effectiveSell. */
+  adjustments?: Partial<Record<BreakdownGroup, number>>;
   lines: BreakdownLineInput[];
 }
 
@@ -130,7 +134,13 @@ export const buildBreakdown = (screens: readonly BreakdownScreenInput[], showCos
       costs[l.group] += l.cost;
     }
     const total = cents(s.effectiveSell);
-    const sells = allocate(total, weights);
+    // Feedback #44 — split the price WITHOUT the fixed adjustments, then add each to its own group.
+    const adj = s.adjustments ?? {};
+    const adjTotal = cents(Object.values(adj).reduce((a, v) => a + (v ?? 0), 0));
+    const sells = allocate(cents(total - adjTotal), weights);
+    for (const [k, v] of Object.entries(adj) as [BreakdownGroup, number | undefined][]) {
+      if (v) sells[k] = cents(sells[k] + v);
+    }
     const groups = emptyGroups(showCost);
     for (const g of BREAKDOWN_GROUPS) {
       groups[g.key] = { sell: sells[g.key], cost: showCost ? cents(costs[g.key]) : null };

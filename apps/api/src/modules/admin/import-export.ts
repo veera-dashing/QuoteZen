@@ -103,6 +103,26 @@ const prepare = async (
       )
     : new Set<string>();
 
+  // Natural-key matching (e.g. postcode): a row with no id whose key already exists becomes an update.
+  const keyToId = new Map<string, bigint>();
+  if (def.importKey) {
+    const key = def.importKey;
+    const keys = rawRows
+      .filter((r) => (r as { id?: unknown }).id === undefined || (r as { id?: unknown }).id === '')
+      .map((r) => (r as Record<string, unknown>)[key])
+      .filter((v): v is string | number => typeof v === 'string' || typeof v === 'number')
+      .map((v) => String(v).trim());
+    if (keys.length) {
+      const found: Array<Record<string, unknown> & { id: bigint }> = await delegate(def).findMany({
+        where: { [key]: { in: keys } },
+        select: { id: true, [key]: true },
+      });
+      for (const r of found) keyToId.set(String(r[key]), r.id);
+      for (const r of found) existing.add(r.id.toString());
+    }
+  }
+  const seenKeys = new Set<string>();
+
   const errors: RowError[] = [];
   const prepared: PreparedRow[] = [];
   let willCreate = 0;
@@ -123,6 +143,14 @@ const prepare = async (
       const r = idColumn.safeParse(rawId);
       if (!r.success) messages.push('id: must be an integer');
       else id = r.data;
+    } else if (def.importKey) {
+      const kv = (raw as Record<string, unknown>)[def.importKey];
+      if (kv !== undefined && kv !== null) {
+        const k = String(kv).trim();
+        if (seenKeys.has(k)) messages.push(`${def.importKey} "${k}" appears more than once in this file`);
+        seenKeys.add(k);
+        id = keyToId.get(k) ?? null;
+      }
     }
 
     // Strip id + undefined values; validate the remaining provided fields.

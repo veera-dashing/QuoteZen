@@ -9,8 +9,10 @@ import {
   createQuoteSchema,
   lcdScreenSchema,
   lineDiscountSchema,
+  elementAdjustmentsSchema,
   recordReviewSchema,
   listQuotesQuerySchema,
+  ledCandidatePriceSchema,
   ledIntakeSchema,
   ledScreenSchema,
   quoteLicenceSchema,
@@ -45,6 +47,7 @@ import {
   recomputeQuote,
   setLcdItemDiscount,
   setLedLineDiscount,
+  setElementAdjustments,
   screenEffectiveSells,
   setOverride,
   updateQuote,
@@ -69,14 +72,17 @@ import {
   deleteLicence,
   configureForQuote,
   optionsForQuote,
+  priceLedCandidates,
   lcdOptionsForQuote,
   deleteLedScreen,
+  duplicateLcdScreen,
   duplicateLedScreen,
   reorderLedScreens,
   setLedScreenQty,
   updateLedScreen,
   updateLedScreenFull,
   updateLcdScreen,
+  repriceScreensForSite,
 } from './screens.js';
 import { buildQuotePdf } from './pdf.js';
 import { buildBom, buildDescriptions, buildPmHandoff, buildSolutionSummary, loadRatios } from './outputs.js';
@@ -105,6 +111,21 @@ const configureSchema = z.object({
   intake: ledIntakeSchema.optional(),
   /** AA2 per-job override: ignore the client's allowed-ratios restriction for this search. */
   ignoreClientRatios: z.boolean().optional(),
+  // New-flow screen requirements (feedback 01/12): service type, module type, cut cabinets, ratio ±3%.
+  serviceType: z.string().trim().max(40).optional(),
+  moduleType: z.enum(['any', 'smd', 'gob', 'cob', 'transparent']).optional(),
+  allowCutCabinets: z.boolean().optional(),
+  requiredRatio: z.coerce.number().positive().optional(),
+  // #30 — screens driven by ONE shared controller (qty when "shared controller" is on); sizes the pick.
+  controllerScreens: z.coerce.number().int().min(1).max(500).optional(),
+  // #72 Fast Entry — narrow the search: pixel pitch (mm) and brightness (nits) ranges, manufacturer,
+  // transparent only (true) / no transparent (false).
+  pitchMinMm: z.coerce.number().positive().optional(),
+  pitchMaxMm: z.coerce.number().positive().optional(),
+  brightnessMin: z.coerce.number().int().nonnegative().optional(),
+  brightnessMax: z.coerce.number().int().positive().optional(),
+  manufacturerId: z.coerce.number().int().positive().optional(),
+  transparent: z.boolean().optional(),
 });
 
 // AA3b: LCD Good/Better/Best — optional target size + category filter (all optional → catalogue-wide).
@@ -114,6 +135,9 @@ const lcdOptionsSchema = z.object({
   displayType: z.enum(LCD_DISPLAY_TYPES).optional(),
   sunExposure: z.string().max(20).optional(),
   preferredBrand: z.string().max(40).optional(),
+  // #72 Fast Entry — brightness range (nits).
+  brightnessMin: z.coerce.number().int().nonnegative().optional(),
+  brightnessMax: z.coerce.number().int().positive().optional(),
 });
 
 const idParam = z.object({ id: z.coerce.bigint() });
@@ -164,7 +188,17 @@ export const quoteRoutes = async (
     const { id } = parse(idParam, request.params);
     await assertOwnership(id, actor(request));
     const input = parse(updateQuoteSchema, request.body);
-    return updateQuote(userId(request), id, input, actor(request).role);
+    const before = await getQuote(id);
+    const updated = await updateQuote(userId(request), id, input, actor(request).role);
+    // #2 — a new site postcode / location changes the regional labour uplift: re-price the screens.
+    const siteChanged =
+      (before.sitePostcode ?? null) !== (updated.sitePostcode ?? null) ||
+      (before.locationId?.toString() ?? null) !== (updated.locationId?.toString() ?? null);
+    if (siteChanged && (updated.ledScreens.length > 0 || updated.lcdScreens.length > 0)) {
+      await repriceScreensForSite(userId(request), id);
+      return getQuote(id);
+    }
+    return updated;
   });
 
   // Soft-delete / restore (P1-05.1): the row + audit are preserved; the quote is hidden from the
@@ -263,6 +297,16 @@ export const quoteRoutes = async (
     const { discountPct } = parse(lineDiscountSchema, request.body);
     return setLcdItemDiscount(actor(request), id, itemId, discountPct);
   });
+
+  // Feedback #44 — fixed $ adjustments on one element of a screen's price (e.g. metalwork −500).
+  for (const kind of ['led', 'lcd'] as const) {
+    app.put(`/quotes/:id/${kind}-screens/:screenId/adjustments`, write, async (request) => {
+      const { id, screenId } = parse(z.object({ id: z.coerce.bigint(), screenId: z.coerce.bigint() }), request.params);
+      await assertOwnership(id, actor(request));
+      const { adjustments } = parse(elementAdjustmentsSchema, request.body);
+      return setElementAdjustments(actor(request), id, kind, screenId, adjustments);
+    });
+  }
 
   // Conflict / validation engine (P1-15): per-screen findings + can-finalise gate.
   app.get('/quotes/:id/validate', auth, async (request) => {
@@ -425,6 +469,14 @@ export const quoteRoutes = async (
     return lcdOptionsForQuote(id, body, actor(request).role === 'admin');
   });
 
+  // ── New flow, "Choose the screen" (#27): installed price per candidate build — read-only ──
+  app.post('/quotes/:id/screens/candidate-prices', write, async (request) => {
+    const { id } = parse(idParam, request.params);
+    await assertOwnership(id, actor(request));
+    const body = parse(ledCandidatePriceSchema, request.body);
+    return priceLedCandidates(id, body);
+  });
+
   // ── Child line items (wizard steps) ──
   app.post('/quotes/:id/led-screens', write, async (request, reply) => {
     const { id } = parse(idParam, request.params);
@@ -457,6 +509,16 @@ export const quoteRoutes = async (
     await assertOwnership(id, actor(request));
     const { screenId } = parse(z.object({ screenId: z.coerce.bigint() }), request.params);
     const screen = await duplicateLedScreen(userId(request), id, screenId);
+    await recomputeQuote(userId(request), id);
+    return reply.code(201).send(screen);
+  });
+
+  // Feedback #67 — clone an LCD screen (deep copy of the screen + its items), then recompute.
+  app.post('/quotes/:id/lcd-screens/:screenId/duplicate', write, async (request, reply) => {
+    const { id } = parse(idParam, request.params);
+    await assertOwnership(id, actor(request));
+    const { screenId } = parse(z.object({ screenId: z.coerce.bigint() }), request.params);
+    const screen = await duplicateLcdScreen(userId(request), id, screenId);
     await recomputeQuote(userId(request), id);
     return reply.code(201).send(screen);
   });

@@ -273,6 +273,40 @@ model Location {
 }
 
 /**
+ * Postcode-specific labour uplift ($/hr). Seen supply the list (postcode, locality, state, uplift) and
+ * import it as CSV from Reference data. When a quote's `sitePostcode` matches an active row, its
+ * `hourlyUplift` REPLACES the quote location's `hourly_uplift`. Empty table = strict no-op.
+ */
+/**
+ * Feedback #71 — the wizard's drop-down lists, maintained by admins in Reference data. One row per
+ * choice: `listKey` names the list (account_exec, service_type, …), `value` is what the quote stores
+ * or filters on, `label` what the user sees. Lower `sortOrder` shows first; `deprecated` hides it.
+ */
+model OptionList {
+  id         BigInt  @id @default(autoincrement())
+  listKey    String  @map("list_key")
+  value      String
+  label      String
+  sortOrder  Int     @default(100) @map("sort_order")
+  deprecated Boolean @default(false) @map("deprecated")
+
+  @@unique([listKey, value])
+  @@map("option_lists")
+}
+
+model RegionalUplift {
+  id           BigInt  @id @default(autoincrement())
+  postcode     String  @unique
+  locality     String?
+  state        String?
+  hourlyUplift Decimal @map("hourly_uplift") @db.Decimal(12, 2)
+  note         String?
+  deprecated   Boolean @default(false) @map("deprecated")
+
+  @@map("regional_uplifts")
+}
+
+/**
  * AA6b — region/product-specific freight override (workshop rule #18: "global freight card + region-
  * & product-specific overrides; handle free-to-location-but-charged ~$90/screen"). Layered ON TOP of
  * the global weight-based freight card: when a row matches a LED screen, the screen's freight becomes
@@ -917,6 +951,8 @@ model Quote {
   discountNote          String?     @map("discount_note")
   /** Quote-wide PI capture (U0): the install site address and free-text project notes. */
   siteAddress           String?     @map("site_address")
+  /// Site postcode — looks up a postcode-specific hourly uplift in `regional_uplifts` (replaces the location's).
+  sitePostcode          String?     @map("site_postcode")
   projectNotes          String?     @map("project_notes")
   // AA1 — site/context intake fields (one-per-quote site details from the workshop intake questionnaire).
   /** The end customer / where it's installed (distinct from the buying `client`). */
@@ -1112,6 +1148,19 @@ model QuoteLedScreen {
   controllerLocation  String?  @map("controller_location")
   /** Space around THIS screen (mm) — determines whether an articulated bracket is needed. */
   spaceAroundScreenMm Int?     @map("space_around_screen_mm")
+  /** Feedback #37 — space per side (mm) when the sides differ; spaceAroundScreenMm = same on all sides. */
+  spaceTopMm          Int?     @map("space_top_mm")
+  spaceBottomMm       Int?     @map("space_bottom_mm")
+  spaceLeftMm         Int?     @map("space_left_mm")
+  spaceRightMm        Int?     @map("space_right_mm")
+  /** Feedback #6 — airside / landside for THIS screen (airport sites). */
+  airsideLandside     String?  @map("airside_landside")
+  /** Feedback #44 — fixed $ adjustments per element ({ frame: -500 }), PER UNIT, added after pricing. */
+  elementAdjustments  Json?    @map("element_adjustments")
+  /** Feedback #46 / #22 / #50 — the requirements this screen was chosen with, kept for re-edit. */
+  serviceType         String?  @map("service_type")
+  moduleType          String?  @map("module_type")
+  allowCutCabinets    Boolean? @map("allow_cut_cabinets")
   /** AA5 — shared-device ratio for THIS screen: N players … (paired with sharedDeviceScreens). */
   sharedDevicePlayers Int?     @map("shared_device_players")
   /** AA5 — … per M screens (paired with sharedDevicePlayers). */
@@ -1234,6 +1283,15 @@ model QuoteLcdScreen {
   controllerLocation     String?  @map("controller_location")
   /** Space around THIS screen (mm) — determines whether an articulated bracket is needed. */
   spaceAroundScreenMm    Int?     @map("space_around_screen_mm")
+  /** Feedback #37 — space per side (mm) when the sides differ; spaceAroundScreenMm = same on all sides. */
+  spaceTopMm             Int?     @map("space_top_mm")
+  spaceBottomMm          Int?     @map("space_bottom_mm")
+  spaceLeftMm            Int?     @map("space_left_mm")
+  spaceRightMm           Int?     @map("space_right_mm")
+  /** Feedback #6 — airside / landside for THIS screen (airport sites). */
+  airsideLandside        String?  @map("airside_landside")
+  /** Feedback #44 — fixed $ adjustments per element ({ frame: -500 }), whole screen, added after pricing. */
+  elementAdjustments     Json?    @map("element_adjustments")
   /** AA5 — shared-device ratio for THIS screen: N players … (paired with sharedDeviceScreens). */
   sharedDevicePlayers    Int?     @map("shared_device_players")
   /** AA5 — … per M screens (paired with sharedDevicePlayers). */

@@ -2,11 +2,13 @@ import {
   buildLcdOrderList,
   describeLcdScreen,
   describeLedScreen,
+  genericDisplayDescription,
   resolveScreenRatio,
   type ScreenRatioRow,
 } from '@quotezen/calc';
 import { prisma } from '@quotezen/db';
 import type { QuoteWithChildren } from './repository.js';
+import { elementAdjustments } from './service.js';
 
 /** Load the screen-ratio lookup so descriptions can use the named ratio (e.g. 9:16) not raw gcd. */
 export const loadRatios = async (): Promise<ScreenRatioRow[]> =>
@@ -112,7 +114,9 @@ export const buildDescriptions = (
       screenId: s.id.toString(),
       type: 'lcd',
       description: describeLcdScreen({
-        model: s.display?.model ?? s.screenName,
+        // Feedback #60 — the client sees a generic description (size, resolution, brightness, hours),
+        // not the model number; the model stays on the order list / BOM / PM handoff.
+        model: lcdClientHead(s),
         warrantyName: s.warranty?.name ?? null,
         locationName: quote.location?.name ?? null,
         orientation: (s.orientation as 'L' | 'P' | null) ?? null,
@@ -127,6 +131,35 @@ export const buildDescriptions = (
 
 type LcdScreen = QuoteWithChildren['lcdScreens'][number];
 
+/**
+ * Feedback #59 — the metalwork on an LED screen, for the quote PDF: the PRICED frame / back cover /
+ * trim lines of its cost breakdown (the `frame_trim` bucket, minus GOB, which is coating not
+ * metalwork, and minus the $0 "(none)" rows), plus the free-text frame / housing note.
+ * e.g. "Frame — Aluminium box frame, Back cover, Trim — Black powder-coat; client to supply wall fixing".
+ * Null when the screen has no metalwork.
+ */
+export const ledMetalworkSummary = (s: QuoteWithChildren['ledScreens'][number]): string | null => {
+  const parts = s.costBreakdown
+    .filter((l) => l.category === 'frame_trim' && !/^GOB/i.test(l.lineLabel) && Number(l.sell ?? 0) > 0)
+    // Frame names in the catalogue can carry client names ("… (Johnny Bigg)"), so the client PDF says
+    // just "Frame" until generic frame descriptions exist (#62).
+    .map((l) => (/^Frame\b/i.test(l.lineLabel) ? 'Frame' : l.lineLabel));
+  const note = s.frameNote?.trim();
+  const items = parts.join(', ');
+  if (!items && !note) return null;
+  return [items, note].filter(Boolean).join('; ');
+};
+
+/** The screen's main display: the screen-level link, else its first display line. */
+const lcdMainDisplay = (s: LcdScreen) =>
+  s.display ?? s.items.find((i) => i.itemType === 'display' && Number(i.qty) > 0 && i.display)?.display ?? null;
+
+/** Feedback #60 — generic display wording for the client text; falls back to the model / screen name. */
+const lcdClientHead = (s: LcdScreen): string | null | undefined => {
+  const disp = lcdMainDisplay(s);
+  return (disp ? genericDisplayDescription({ ...disp, sizeInch: disp.sizeInch?.toString() }) : null) ?? disp?.model ?? s.screenName;
+};
+
 /** Item description or its catalog model, for LCD narrative building. */
 const lcdItemLabel = (i: LcdScreen['items'][number]): string =>
   (i.description ?? i.display?.model ?? '').trim();
@@ -138,11 +171,19 @@ const lcdExternalMediaplayers = (s: LcdScreen): string[] =>
     .map(lcdItemLabel)
     .filter((d) => d.length > 0);
 
+/**
+ * Feedback #61 — in the CLIENT text a bracket shows its catalogue description (e.g. "Flat Wall
+ * Bracket"), maintained in Reference data → Display catalog, instead of its model; brackets with no
+ * description yet keep the model. The order list / BOM still use the model.
+ */
+const lcdClientItemLabel = (i: LcdScreen['items'][number]): string =>
+  (i.itemType === 'bracket' && i.display?.description?.trim()) || lcdItemLabel(i);
+
 /** Bracket + install item descriptions worth surfacing in the LCD description (tab B2). */
 const lcdComponentDescriptions = (s: LcdScreen): string[] =>
   s.items
     .filter((i) => (i.itemType === 'bracket' || i.itemType === 'install') && Number(i.qty) > 0)
-    .map(lcdItemLabel)
+    .map(lcdClientItemLabel)
     .filter((d) => d.length > 0);
 
 /** Order list (tab B56): "N x <display>, N x <bracket>, …" from the screen's display + bracket items. */
@@ -165,6 +206,8 @@ export interface BomScreen {
   description: string;
   components: BomComponent[];
   costLines: Array<{ label: string; category: string | null; cost: string | null; sell: string | null }>;
+  /** Feedback #44 — fixed $ price adjustments per element (per unit), e.g. { frame: -500 }. */
+  adjustments: Record<string, number>;
 }
 
 const componentName = (c: QuoteWithChildren['ledScreens'][number]['components'][number]): string =>
@@ -180,10 +223,10 @@ export const buildBom = (
   showCost: boolean,
   ratios?: readonly ScreenRatioRow[],
 ): BomScreen[] => {
-  const descriptions = new Map(buildDescriptions(quote, ratios).map((d) => [d.screenId, d.description]));
+  const descriptions = new Map(buildDescriptions(quote, ratios).map((d) => [`${d.type}:${d.screenId}`, d.description]));
   return quote.ledScreens.map((s) => ({
     screenId: s.id.toString(),
-    description: descriptions.get(s.id.toString()) ?? (s.screenName ?? 'LED screen'),
+    description: descriptions.get(`led:${s.id.toString()}`) ?? (s.screenName ?? 'LED screen'),
     components: [
       ...(s.ledProduct ? [{ type: 'led_panel', name: s.ledProduct.model, qty: s.qty, unitCost: null, unitSell: null }] : []),
       ...(s.frame ? [{ type: 'frame', name: s.frame.name, qty: 1, unitCost: showCost ? dec(s.frame.price) : null, unitSell: null }] : []),
@@ -202,6 +245,7 @@ export const buildBom = (
       cost: showCost ? dec(l.cost) : null,
       sell: dec(l.sell),
     })),
+    adjustments: elementAdjustments(s),
   }));
 };
 
@@ -221,6 +265,7 @@ export const buildSolutionSummary = (quote: QuoteWithChildren, showCost: boolean
     installMethod: s.installMethod?.name ?? null,
     priceTotal: dec(s.priceTotal),
     costTotal: showCost ? dec(s.priceScreenMediaplayer) : null,
+    priceAdjustments: elementAdjustments(s), // #44 — per unit, on top of priceTotal
   })),
   lcdScreens: quote.lcdScreens.map((s) => ({
     name: s.screenName,
@@ -229,6 +274,7 @@ export const buildSolutionSummary = (quote: QuoteWithChildren, showCost: boolean
     installMethod: s.installMethod?.name ?? null,
     priceTotal: dec(s.priceTotal),
     costTotal: showCost ? dec(s.priceScreenMediaplayer) : null,
+    priceAdjustments: elementAdjustments(s), // #44 — whole screen, on top of priceTotal
     // Order list (tab B56): what to procure for this display.
     orderList: lcdOrderList(s),
   })),
@@ -262,6 +308,17 @@ const sharedDeviceRatio = (players: number | null, screens: number | null): stri
     ? `${players} player${players === 1 ? '' : 's'} per ${screens} screen${screens === 1 ? '' : 's'}`
     : null;
 
+/** Feedback #37 — "50 mm" when the same on all sides, else "top 50 / bottom 0 / left 20 / right 20 mm". */
+const spaceAround = (s: {
+  spaceAroundScreenMm: number | null; spaceTopMm: number | null; spaceBottomMm: number | null;
+  spaceLeftMm: number | null; spaceRightMm: number | null;
+}): string | null => {
+  const sides: [string, number | null][] = [['top', s.spaceTopMm], ['bottom', s.spaceBottomMm], ['left', s.spaceLeftMm], ['right', s.spaceRightMm]];
+  const set = sides.filter(([, v]) => v != null);
+  if (set.length > 0) return `${set.map(([k, v]) => `${k} ${v}`).join(' / ')} mm`;
+  return s.spaceAroundScreenMm != null ? `${s.spaceAroundScreenMm} mm` : null;
+};
+
 /**
  * Site context (AA1): the one-per-quote intake/PI fields from the workshop intake questionnaire.
  * Defensive — only the fields that are set are surfaced (nulls omitted). Returns `null` when none
@@ -271,7 +328,8 @@ const buildSiteContext = (quote: QuoteWithChildren): Record<string, string> | nu
   const ctx: Record<string, string> = {};
   if (quote.endCustomer) ctx.endCustomer = quote.endCustomer;
   if (quote.siteAddress) ctx.siteAddress = quote.siteAddress;
-  if (quote.airsideLandside) ctx.airsideLandside = quote.airsideLandside;
+  // Feedback #6 — airside / landside now lives on each screen; the quote value is kept for old quotes only.
+  if (quote.airsideLandside && ![...quote.ledScreens, ...quote.lcdScreens].some((s) => s.airsideLandside)) ctx.airsideLandside = quote.airsideLandside;
   if (quote.powerDataAvailable) ctx.powerDataAvailable = quote.powerDataAvailable;
   if (quote.windowFacing != null) ctx.windowFacing = quote.windowFacing ? 'Yes' : 'No';
   // Intake form v2 — account exec.
@@ -327,7 +385,8 @@ const buildCommercial = (quote: QuoteWithChildren): Record<string, string> | nul
   if (quote.budgetAud != null) c.budgetAud = dec(quote.budgetAud);
   if (quote.tenureMonths != null) c.tenureMonths = `${quote.tenureMonths} month${quote.tenureMonths === 1 ? '' : 's'}`;
   if (quote.clientMustHaves) c.clientMustHaves = quote.clientMustHaves;
-  if (quote.needsSolutionsEngineer != null) c.needsSolutionsEngineer = quote.needsSolutionsEngineer ? 'Yes' : 'No';
+  // #12 — the question is hidden in the form, so only a real Yes is shown.
+  if (quote.needsSolutionsEngineer) c.needsSolutionsEngineer = 'Yes';
   return Object.keys(c).length > 0 ? c : null;
 };
 
@@ -362,6 +421,8 @@ export const buildPmHandoff = (quote: QuoteWithChildren) => ({
     labourHours: dec(s.labourHours),
     installMethod: s.installMethod?.name ?? null,
     serviceAccess: s.serviceAccess ?? null,
+    // Feedback #46 — the service type the screen was chosen for (front / rear / either).
+    serviceType: s.serviceType ?? null,
     // AA1 — recess/cavity depth (mm); omitted (null) when not captured.
     recessDepthMm: s.recessDepthMm ?? null,
     // AA1 — sun exposure at this screen's position; omitted (null) when not captured.
@@ -370,7 +431,9 @@ export const buildPmHandoff = (quote: QuoteWithChildren) => ({
     wallSubstrate: s.wallSubstrate ?? null,
     // AA1 / intake-v2 / AA5 — per-screen controller location, surrounding space, and shared-device ratio.
     controllerLocation: s.controllerLocation ?? null,
-    spaceAroundScreenMm: s.spaceAroundScreenMm != null ? `${s.spaceAroundScreenMm} mm` : null,
+    spaceAroundScreenMm: spaceAround(s),
+    // Feedback #6 — airside / landside is per screen.
+    airsideLandside: s.airsideLandside ?? null,
     sharedDeviceRatio: sharedDeviceRatio(s.sharedDevicePlayers, s.sharedDeviceScreens),
     // AA2 — content authoring + flatness notes (null/false when not captured).
     contentRatio: s.contentRatio ?? null,
@@ -390,7 +453,9 @@ export const buildPmHandoff = (quote: QuoteWithChildren) => ({
     wallSubstrate: s.wallSubstrate ?? null,
     // AA1 / intake-v2 / AA5 — per-screen controller location, surrounding space, and shared-device ratio.
     controllerLocation: s.controllerLocation ?? null,
-    spaceAroundScreenMm: s.spaceAroundScreenMm != null ? `${s.spaceAroundScreenMm} mm` : null,
+    spaceAroundScreenMm: spaceAround(s),
+    // Feedback #6 — airside / landside is per screen.
+    airsideLandside: s.airsideLandside ?? null,
     sharedDeviceRatio: sharedDeviceRatio(s.sharedDevicePlayers, s.sharedDeviceScreens),
     // AA3a — site/requirement fields (defensive: null when not captured).
     requiresAndroid: s.requiresAndroid ?? null,

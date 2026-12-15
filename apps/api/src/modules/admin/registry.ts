@@ -35,6 +35,11 @@ export interface TableDef {
   listFields: string[];
   searchFields: string[];
   readonly?: boolean;
+  /**
+   * Natural key for CSV import: a row with no `id` whose key value already exists UPDATES that row
+   * instead of creating a duplicate (so a re-imported list refreshes in place).
+   */
+  importKey?: string;
 }
 
 const cap = (s: string): string =>
@@ -116,6 +121,17 @@ export const TABLES: TableDef[] = [
     listFields: ['name', 'freightMultiplier', 'freightMin', 'hourlyUplift'],
   },
   {
+    // Postcode-specific labour uplift, supplied by Seen as a CSV list. Matched on postcode on import
+    // (re-import updates). Replaces the location's hourly uplift when the quote's site postcode matches.
+    resource: 'regional-uplifts', model: 'regionalUplift', label: 'Regional Uplifts (postcodes)', group: 'Locations & Freight',
+    titleField: 'postcode', searchFields: ['postcode', 'locality', 'state'], importKey: 'postcode',
+    fields: [
+      f('postcode', 'string', true), f('locality'), f('state'), { ...f('hourlyUplift', 'decimal', true), min: 0 },
+      f('note'), DEPRECATED,
+    ],
+    listFields: ['postcode', 'locality', 'state', 'hourlyUplift', 'deprecated'],
+  },
+  {
     resource: 'freight-options', model: 'freightOption', label: 'Freight Options', group: 'Locations & Freight',
     titleField: 'name', searchFields: ['name'],
     fields: [f('name', 'string', true), f('rate', 'decimal'), DEPRECATED],
@@ -132,6 +148,23 @@ export const TABLES: TableDef[] = [
       f('note'), DEPRECATED,
     ],
     listFields: ['locationId', 'manufacturerId', 'ratePerScreenAud', 'note', 'deprecated'],
+  },
+
+  // ── Drop-down lists (#71) ──
+  {
+    // Every choice offered by the wizard's drop-downs. `value` is what is saved / filtered on; for
+    // service type the wording decides front / rear ("Hanging front" → front), and module type values
+    // must stay any / smd / gob / cob / transparent (only their labels and order are free).
+    resource: 'option-lists', model: 'optionList', label: 'Drop-down lists', group: 'General',
+    titleField: 'label', searchFields: ['listKey', 'value', 'label'],
+    fields: [
+      f('listKey', 'enum', true, [
+        'account_exec', 'service_type', 'module_type', 'media_player_supply', 'airside_landside',
+        'run_time', 'lcd_brand', 'led_brightness', 'lcd_brightness',
+      ]),
+      f('value', 'string', true), f('label', 'string', true), f('sortOrder', 'int'), DEPRECATED,
+    ],
+    listFields: ['listKey', 'label', 'value', 'sortOrder', 'deprecated'],
   },
 
   // ── LED ──

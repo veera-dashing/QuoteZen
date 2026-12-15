@@ -69,7 +69,7 @@ export default function KbPage() {
                 <td>{r.jobReference}</td>
                 <td>{r.clientName ?? '—'}</td>
                 <td className="muted">{r.productModels ?? '—'}</td>
-                <td className="cell-num">{Number(r.grandTotal).toLocaleString()}</td>
+                <td className="cell-num">{Math.round(Number(r.grandTotal)).toLocaleString()}</td>
                 <td className="cell-num">{r.margin ? `${(Number(r.margin) * 100).toFixed(1)}%` : '—'}</td>
                 <td>
                   <span className="pill">{r.outcome}</span>

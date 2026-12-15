@@ -55,6 +55,10 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 
+// Install / freight are reported as services (commit 5f51303), so a screen's price is equipment + services.
+const upfront = (q: { totalEquipment: string; totalServices: string }): number =>
+  Number(q.totalEquipment) + Number(q.totalServices);
+
 describe('manual price overrides (P1-17)', () => {
   it('pins an override into the rollup, flags it downstream, and reverts on clear', async () => {
     const { quoteId, screenId, unit } = await newQuoteWithScreen(auth());
@@ -62,7 +66,7 @@ describe('manual price overrides (P1-17)', () => {
 
     // Baseline: equipment == the computed per-unit price.
     const baseline = await app.inject({ method: 'POST', url: `/quotes/${quoteId}/recompute`, headers: auth() });
-    expect(Number(baseline.json().totalEquipment)).toBeCloseTo(unit, 2);
+    expect(upfront(baseline.json())).toBeCloseTo(unit, 2);
 
     // Set an override to a clearly different sell value.
     const overrideValue = Math.round((unit + 5000) * 100) / 100;
@@ -73,11 +77,11 @@ describe('manual price overrides (P1-17)', () => {
       payload: { targetType: 'led_screen_price', targetId: Number(screenId), value: overrideValue, reason: 'Customer-negotiated price' },
     });
     expect(set.statusCode).toBe(200);
-    const setBody = set.json() as { override: { originalValue: string; overrideValue: string }; quote: { totalEquipment: string } };
+    const setBody = set.json() as { override: { originalValue: string; overrideValue: string }; quote: { totalEquipment: string; totalServices: string } };
     // originalValue captured the computed value; the pinned value rolled into equipment.
     expect(Number(setBody.override.originalValue)).toBeCloseTo(unit, 2);
     expect(Number(setBody.override.overrideValue)).toBeCloseTo(overrideValue, 2);
-    expect(Number(setBody.quote.totalEquipment)).toBeCloseTo(overrideValue, 2);
+    expect(upfront(setBody.quote)).toBeCloseTo(overrideValue, 2);
 
     // priceQuote flags the affected section + lists the active override.
     const priced = await app.inject({ method: 'POST', url: `/quotes/${quoteId}/price`, headers: auth() });
@@ -85,7 +89,7 @@ describe('manual price overrides (P1-17)', () => {
       hasOverrides: boolean;
       overrides: Array<{ targetId: string }>;
       sections: Array<{ type: string; overridden?: boolean; total: string; computedTotal?: string; targetId?: string }>;
-      totals: { equipment: string };
+      totals: { equipment: string; services: string };
     };
     expect(pBody.hasOverrides).toBe(true);
     expect(pBody.overrides.some((o) => o.targetId === String(screenId))).toBe(true);
@@ -93,7 +97,7 @@ describe('manual price overrides (P1-17)', () => {
     expect(led?.overridden).toBe(true);
     expect(Number(led?.total)).toBeCloseTo(overrideValue, 2);
     expect(Number(led?.computedTotal)).toBeCloseTo(unit, 2);
-    expect(Number(pBody.totals.equipment)).toBeCloseTo(overrideValue, 2);
+    expect((Number(pBody.totals.equipment) + Number(pBody.totals.services))).toBeCloseTo(overrideValue, 2);
 
     // GET /overrides returns the active override.
     const list = await app.inject({ method: 'GET', url: `/quotes/${quoteId}/overrides`, headers: auth() });
@@ -109,7 +113,7 @@ describe('manual price overrides (P1-17)', () => {
     // Clear → equipment reverts to the computed value, no active overrides.
     const cleared = await app.inject({ method: 'DELETE', url: `/quotes/${quoteId}/overrides/${overrideId}`, headers: auth() });
     expect(cleared.statusCode).toBe(200);
-    expect(Number(cleared.json().totalEquipment)).toBeCloseTo(unit, 2);
+    expect(upfront(cleared.json())).toBeCloseTo(unit, 2);
     const after = await app.inject({ method: 'GET', url: `/quotes/${quoteId}/overrides`, headers: auth() });
     expect((after.json() as unknown[]).length).toBe(0);
   });

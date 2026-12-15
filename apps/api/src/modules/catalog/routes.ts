@@ -14,6 +14,16 @@ export const catalogRoutes = async (app: FastifyInstance): Promise<void> => {
   app.get('/catalog/clients', auth, () => prisma.client.findMany({ orderBy: { name: 'asc' } }));
   app.get('/catalog/locations', auth, () => prisma.location.findMany({ orderBy: { name: 'asc' } }));
   app.get('/catalog/settings', auth, () => prisma.setting.findMany({ orderBy: { key: 'asc' } }));
+  // Feedback #71 — the wizard's drop-down lists, grouped by list: { service_type: [{ value, label }], … }.
+  app.get('/catalog/option-lists', auth, async () => {
+    const rows = await prisma.optionList.findMany({
+      where: { deprecated: false },
+      orderBy: [{ listKey: 'asc' }, { sortOrder: 'asc' }, { label: 'asc' }],
+    });
+    const out: Record<string, Array<{ value: string; label: string }>> = {};
+    for (const r of rows) (out[r.listKey] ??= []).push({ value: r.value, label: r.label });
+    return out;
+  });
 
   app.get('/catalog/led-products', auth, () =>
     prisma.ledProduct.findMany({ orderBy: { model: 'asc' } }),
