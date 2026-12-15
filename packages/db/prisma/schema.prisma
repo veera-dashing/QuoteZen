@@ -277,6 +277,23 @@ model Location {
  * import it as CSV from Reference data. When a quote's `sitePostcode` matches an active row, its
  * `hourlyUplift` REPLACES the quote location's `hourly_uplift`. Empty table = strict no-op.
  */
+/**
+ * Feedback #71 — the wizard's drop-down lists, maintained by admins in Reference data. One row per
+ * choice: `listKey` names the list (account_exec, service_type, …), `value` is what the quote stores
+ * or filters on, `label` what the user sees. Lower `sortOrder` shows first; `deprecated` hides it.
+ */
+model OptionList {
+  id         BigInt  @id @default(autoincrement())
+  listKey    String  @map("list_key")
+  value      String
+  label      String
+  sortOrder  Int     @default(100) @map("sort_order")
+  deprecated Boolean @default(false) @map("deprecated")
+
+  @@unique([listKey, value])
+  @@map("option_lists")
+}
+
 model RegionalUplift {
   id           BigInt  @id @default(autoincrement())
   postcode     String  @unique

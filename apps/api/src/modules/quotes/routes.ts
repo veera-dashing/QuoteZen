@@ -112,12 +112,20 @@ const configureSchema = z.object({
   /** AA2 per-job override: ignore the client's allowed-ratios restriction for this search. */
   ignoreClientRatios: z.boolean().optional(),
   // New-flow screen requirements (feedback 01/12): service type, module type, cut cabinets, ratio ±3%.
-  serviceType: z.enum(['front', 'rear', 'either']).optional(),
-  moduleType: z.enum(['any', 'smd', 'gob', 'cob']).optional(),
+  serviceType: z.string().trim().max(40).optional(),
+  moduleType: z.enum(['any', 'smd', 'gob', 'cob', 'transparent']).optional(),
   allowCutCabinets: z.boolean().optional(),
   requiredRatio: z.coerce.number().positive().optional(),
   // #30 — screens driven by ONE shared controller (qty when "shared controller" is on); sizes the pick.
   controllerScreens: z.coerce.number().int().min(1).max(500).optional(),
+  // #72 Fast Entry — narrow the search: pixel pitch (mm) and brightness (nits) ranges, manufacturer,
+  // transparent only (true) / no transparent (false).
+  pitchMinMm: z.coerce.number().positive().optional(),
+  pitchMaxMm: z.coerce.number().positive().optional(),
+  brightnessMin: z.coerce.number().int().nonnegative().optional(),
+  brightnessMax: z.coerce.number().int().positive().optional(),
+  manufacturerId: z.coerce.number().int().positive().optional(),
+  transparent: z.boolean().optional(),
 });
 
 // AA3b: LCD Good/Better/Best — optional target size + category filter (all optional → catalogue-wide).
@@ -127,6 +135,9 @@ const lcdOptionsSchema = z.object({
   displayType: z.enum(LCD_DISPLAY_TYPES).optional(),
   sunExposure: z.string().max(20).optional(),
   preferredBrand: z.string().max(40).optional(),
+  // #72 Fast Entry — brightness range (nits).
+  brightnessMin: z.coerce.number().int().nonnegative().optional(),
+  brightnessMax: z.coerce.number().int().positive().optional(),
 });
 
 const idParam = z.object({ id: z.coerce.bigint() });

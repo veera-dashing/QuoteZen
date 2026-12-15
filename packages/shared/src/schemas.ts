@@ -204,8 +204,9 @@ export const ledScreenSchema = z.object({
   desiredHeightMm: z.coerce.number().positive().optional(),
   rotateCabinets: z.boolean().default(false),
   /** Feedback #46 / #22 / #50 — requirements the screen was chosen with (kept for re-edit; not priced). */
-  serviceType: z.enum(['either', 'front', 'rear']).optional(),
-  moduleType: z.enum(['any', 'smd', 'gob', 'cob']).optional(),
+  // #72 — any admin-named service type ("Hanging front", "Rear stick"…); the wording decides front / rear.
+  serviceType: z.string().trim().max(40).optional(),
+  moduleType: z.enum(['any', 'smd', 'gob', 'cob', 'transparent']).optional(),
   allowCutCabinets: z.boolean().optional(),
   /** AA1 — recess/cavity depth in mm (site-prep detail; descriptive, not priced). */
   recessDepthMm: z.coerce.number().int().nonnegative().optional(),

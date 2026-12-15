@@ -7,6 +7,8 @@ import {
   ratioWithin,
   serviceAccessKind,
   suggestRatioSizes,
+  serviceWantOf,
+  withinRange,
 } from './screen-filters.js';
 
 describe('service type (#46)', () => {
@@ -88,5 +90,29 @@ describe('required aspect ratio ±3% (#16)', () => {
       smaller: { widthMm: 1600, heightMm: 900 },
     });
     expect(suggestRatioSizes(0, 1000, r169)).toBeNull();
+  });
+});
+
+describe('Fast Entry filters (#72)', () => {
+  it('reads front / rear from any service-type wording', () => {
+    expect(serviceWantOf('Hanging front')).toBe('front');
+    expect(serviceWantOf('Rear stick')).toBe('rear');
+    expect(serviceWantOf('Either')).toBe('either');
+    expect(serviceWantOf('front')).toBe('front');
+    expect(matchesServiceType('Rear', 'Hanging front')).toBe(false);
+    expect(matchesServiceType('IP65, Dual', 'Front stick')).toBe(true);
+  });
+
+  it('transparent module type keeps only transparent panels', () => {
+    expect(matchesModuleType({ isTransparent: true }, 'transparent')).toBe(true);
+    expect(matchesModuleType({ isTransparent: false }, 'transparent')).toBe(false);
+  });
+
+  it('ranges: either end optional, unknown values kept', () => {
+    expect(withinRange(2.5, 1.5, 3)).toBe(true);
+    expect(withinRange(4, 1.5, 3)).toBe(false);
+    expect(withinRange(1, 1.5, null)).toBe(false);
+    expect(withinRange(null, 1.5, 3)).toBe(true);
+    expect(withinRange(5000, undefined, undefined)).toBe(true);
   });
 });
