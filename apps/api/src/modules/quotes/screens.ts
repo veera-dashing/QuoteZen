@@ -38,6 +38,8 @@ import {
   type TreeConstraints,
   matchesModuleType,
   matchesServiceType,
+  serviceWantOf,
+  withinRange,
   ratioWithin,
   type ModuleType,
   type ServiceType,
@@ -178,7 +180,7 @@ export interface ConfigureInput {
   ignoreClientRatios?: boolean;
   // ── New-flow screen requirements (feedback 01/12) — all optional; absent → unchanged behaviour ──
   /** #46 — Front, Rear or Either service. */
-  serviceType?: ServiceType;
+  serviceType?: ServiceType | string;
   /** #22 / #34 — Standard (SMD), GOB or COB, chosen by hand. */
   moduleType?: ModuleType;
   /** #26 / #50 — false drops builds that need cabinets cut to fit. */
@@ -187,6 +189,13 @@ export interface ConfigureInput {
   requiredRatio?: number;
   /** #30 — one shared controller drives this many screens, so it must cover all their pixels / ports. */
   controllerScreens?: number;
+  /** #72 Fast Entry — pixel pitch range (mm), brightness range (nits), manufacturer, transparent Y/N. */
+  pitchMinMm?: number;
+  pitchMaxMm?: number;
+  brightnessMin?: number;
+  brightnessMax?: number;
+  manufacturerId?: number;
+  transparent?: boolean;
 }
 
 export const configureForQuote = async (
@@ -219,14 +228,25 @@ export const configureForQuote = async (
   const wantService = input.serviceType ?? 'either';
   const wantModule = input.moduleType ?? 'any';
   const eligible = products.filter(
-    (p) => matchesServiceType(p.serviceAccess, wantService) && matchesModuleType(p, wantModule),
+    (p) =>
+      matchesServiceType(p.serviceAccess, wantService) &&
+      matchesModuleType(p, wantModule) &&
+      // #72 Fast Entry narrowing (each absent → no effect).
+      withinRange(p.pixelPitchH != null ? Number(p.pixelPitchH) : null, input.pitchMinMm, input.pitchMaxMm) &&
+      withinRange(p.brightnessNits, input.brightnessMin, input.brightnessMax) &&
+      (input.manufacturerId == null || p.manufacturerId === BigInt(input.manufacturerId)) &&
+      (input.transparent == null || p.isTransparent === input.transparent),
   );
   const requirementReasons: string[] = [];
   if (eligible.length < products.length) {
     const what = [
-      wantService !== 'either' ? `${wantService} service` : null,
+      serviceWantOf(wantService) !== 'either' ? `${wantService} service` : null,
       wantModule !== 'any' ? `${wantModule.toUpperCase()} modules` : null,
-    ].filter(Boolean).join(' and ');
+      input.pitchMinMm != null || input.pitchMaxMm != null ? 'in the pixel pitch range' : null,
+      input.brightnessMin != null || input.brightnessMax != null ? 'in the brightness range' : null,
+      input.manufacturerId != null ? 'from the chosen manufacturer' : null,
+      input.transparent != null ? (input.transparent ? 'transparent' : 'non-transparent') : null,
+    ].filter(Boolean).join(', ');
     requirementReasons.push(`${products.length - eligible.length} product(s) excluded — not ${what}.`);
   }
   const cfgProducts: ConfigProduct[] = eligible.map((p) => ({
@@ -604,6 +624,9 @@ export const lcdOptionsForQuote = async (
     sunExposure?: string | null;
     /** The screen's brand preference (Samsung / Philips / Hisense / LG / Other). */
     preferredBrand?: string | null;
+    /** #72 Fast Entry — brightness range (nits). */
+    brightnessMin?: number | null;
+    brightnessMax?: number | null;
   },
   showCost: boolean,
 ): Promise<{ options: LcdTierOption[]; reasons: string[]; distinctProducts: number; commercialHints: CommercialHints }> => {
@@ -633,7 +656,17 @@ export const lcdOptionsForQuote = async (
       category: r.category ?? null,
     }))
     // A tier must be a real screen with a size and a sell price (drops mounts, licences, lenses…).
-    .filter((c) => c.sellAud > 0 && c.sizeIn != null);
+    .filter((c) => c.sellAud > 0 && c.sizeIn != null)
+    // #72 — brightness range. The catalogue has no brightness column: use the nits figure in the model /
+    // description when there is one; 1,500+ nits also means a high-bright display.
+    .filter((c) => {
+      const row = rows.find((r) => r.id.toString() === c.id);
+      const m = /(\d{3,4})\s*(?:cd\/m|nit)/i.exec(`${row?.model ?? ''} ${row?.description ?? ''}`);
+      const nits = m ? Number(m[1]) : null;
+      if (nits != null) return withinRange(nits, input.brightnessMin, input.brightnessMax);
+      if ((input.brightnessMin ?? 0) >= 1500) return (c.category ?? '').toLowerCase().includes('high bright');
+      return true;
+    });
 
   // Brand preference: only that brand ("Other" = anything but the big four); fall back to all brands.
   const BIG_FOUR = ['samsung', 'philips', 'hisense', 'lg'];

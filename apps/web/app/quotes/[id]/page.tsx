@@ -6,9 +6,11 @@ import { createPortal } from 'react-dom';
 import { api, ApiError, downloadFile, getRole, uploadFile } from '@/lib/api';
 import SearchSelect from '@/components/SearchSelect';
 import RecordForm from '@/components/RecordForm';
+import FastEntry from '@/components/FastEntry';
 import type { Row, TableDef } from '@/lib/types';
 import type { LedIntakeInput } from '@quotezen/shared';
 import { UnsavedGuardProvider, useFormDirty, useUnsavedGuard } from '@/components/UnsavedGuard';
+import { optionsFor, useOptionLists } from '@/lib/option-lists';
 
 interface Opt { id: string; name?: string; model?: string; sell?: string | null; totalCost?: string | null; usd?: string | null; category?: string; code?: string; brand?: string | null; years?: number; rate?: string | number | null; isCob?: boolean; gobIncluded?: boolean | null; backcoverCost?: string | null; sizeInch?: string | number | null }
 
@@ -681,6 +683,7 @@ function DetailsStep({ quote, part, onChange }: { quote: Quote | null; part: 'cu
   // #12 — the "needs a solutions engineer" question is hidden; its stored value is left as it is.
   // Intake form v2 — account exec and space around screen.
   const [accountExec, setAccountExec] = useState(quote?.accountExec ?? '');
+  const optionLists = useOptionLists(); // #71
   const isAdmin = getRole() === 'admin';
   // Client + Location are required to APPROVE a quote, not to save one. They drive a hint only —
   // never a save block — so part-finished work is never stranded (e.g. the site address is known but
@@ -705,8 +708,6 @@ function DetailsStep({ quote, part, onChange }: { quote: Quote | null; part: 'cu
   const [locations, setLocations] = useState<Opt[]>([]);
   const [currencies, setCurrencies] = useState<Opt[]>([]);
   const [viewers, setViewers] = useState<Array<{ id: string; name: string; email: string }>>([]);
-  // Feedback #5 — Account Exec is picked from the portal's active users, shown with their role.
-  const [accountExecs, setAccountExecs] = useState<Array<{ id: string; name: string; role: string }>>([]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
@@ -729,21 +730,17 @@ function DetailsStep({ quote, part, onChange }: { quote: Quote | null; part: 'cu
       setCurrencies(cur);
       setViewers(v);
     });
-    api<Array<{ id: string; name: string; role: string }>>('/users/account-execs')
-      .then(setAccountExecs)
-      .catch(() => setAccountExecs([]));
   }, [canWrite]);
 
-  // Feedback #5 — drop-down options: "Name — Role" for every active user. The quote stores the NAME (the
-  // existing account_exec text column), so a value typed before this, or a user who has since been
-  // deactivated, is kept and shown as its own option instead of being silently cleared.
-  const roleLabel = (r: string) => r.charAt(0).toUpperCase() + r.slice(1);
-  const accountExecOptions = [
-    ...accountExecs.map((u) => ({ value: u.name, label: `${u.name} — ${roleLabel(u.role)}` })),
-    ...(accountExec.trim() && !accountExecs.some((u) => u.name === accountExec)
-      ? [{ value: accountExec, label: `${accountExec} (not a current user)` }]
-      : []),
-  ];
+  // Feedback #5 / #71 — Seen's Account Exec names, maintained in Reference data → Drop-down lists. The
+  // built-in names below are used until that list loads. The quote stores the name, so a name saved
+  // before (e.g. a portal user) is kept as its own option instead of being silently cleared.
+  const accountExecOptions = optionsFor(
+    optionLists,
+    'account_exec',
+    ['Renee Petale', 'Travis Woods', 'Paula Campbell', 'Michael Jayaranjan'].map((n) => ({ value: n, label: n })),
+    accountExec,
+  );
 
   // Lazy-load the clients table definition only when the drawer is first opened: `/admin/_meta`
   // describes every registry table, so there's no reason to pull it on every quote-details view.
@@ -1067,11 +1064,11 @@ function DetailsStep({ quote, part, onChange }: { quote: Quote | null; part: 'cu
             onChange={(v) => { setMediaPlayerSupply(v); setDirty(true); }}
             allowEmpty
             placeholder="—"
-            options={[
+            options={optionsFor(optionLists, 'media_player_supply', [
               { value: 'Seen', label: 'Seen' },
               { value: 'Client-supplied', label: 'Client-supplied' },
               { value: 'Mandated', label: 'Mandated' },
-            ]}
+            ], mediaPlayerSupply)}
           />
         </div>
         <div>
@@ -1452,11 +1449,32 @@ function siteBody(spaceAll: string, sides: SpaceSides, airsideLandside: string):
   if (airsideLandside) body.airsideLandside = airsideLandside;
   return Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined));
 }
+// #71 — built-in choices, used until Reference data → Drop-down lists has loaded (or if a list is empty).
+const SERVICE_TYPE_FALLBACK = [
+  { value: 'either', label: 'Either' }, { value: 'front', label: 'Front' }, { value: 'rear', label: 'Rear' },
+];
+const MODULE_TYPES = ['any', 'smd', 'gob', 'cob', 'transparent'] as const;
+type ModuleTypeValue = (typeof MODULE_TYPES)[number];
+const MODULE_TYPE_FALLBACK = [
+  { value: 'any', label: 'Any' }, { value: 'smd', label: 'Standard (SMD)' }, { value: 'gob', label: 'GOB' },
+  { value: 'cob', label: 'COB' }, { value: 'transparent', label: 'Transparent' },
+];
+/** Module types: the admin list's labels / order, but only the values the screen finder understands. */
+const moduleTypeOptions = (lists: ReturnType<typeof useOptionLists>) =>
+  optionsFor(lists, 'module_type', MODULE_TYPE_FALLBACK).filter((o) => MODULE_TYPES.includes(o.value as ModuleTypeValue));
+const RUN_TIME_FALLBACK = [
+  { value: 'Business hours (16/7)', label: 'Business hours (16/7)' },
+  { value: '24/7', label: '24/7' },
+  { value: 'Always on (24/7)', label: 'Always on (24/7)' },
+];
+const LCD_BRAND_FALLBACK = ['Samsung', 'Philips', 'Hisense', 'LG', 'Other'].map((b) => ({ value: b, label: b }));
+
 function SpaceAirsideFields({ spaceAll, setSpaceAll, sides, setSides, airsideLandside, setAirsideLandside }: {
   spaceAll: string; setSpaceAll: (v: string) => void;
   sides: SpaceSides; setSides: (v: SpaceSides) => void;
   airsideLandside: string; setAirsideLandside: (v: string) => void;
 }) {
+  const optionLists = useOptionLists(); // #71
   const side = (k: 'top' | 'bottom' | 'left' | 'right', label: string) => (
     <div key={k}>
       <label>Space {label} (mm)</label>
@@ -1471,11 +1489,11 @@ function SpaceAirsideFields({ spaceAll, setSpaceAll, sides, setSides, airsideLan
         onChange={setAirsideLandside}
         allowEmpty
         placeholder="—"
-        options={[
+        options={optionsFor(optionLists, 'airside_landside', [
           { value: 'Airside', label: 'Airside' },
           { value: 'Landside', label: 'Landside' },
           { value: 'N/A', label: 'N/A' },
-        ]}
+        ], airsideLandside)}
       />
     </div>
     <div>
@@ -1507,7 +1525,7 @@ interface LedScreenDraft {
   frameNote: string; serviceDescriptionSuffix: string;
   flatnessRequired: boolean;
   // Optional so drafts saved before these fields existed still restore.
-  serviceType?: 'either' | 'front' | 'rear'; moduleType?: 'any' | 'smd' | 'gob' | 'cob'; allowCut?: boolean;
+  serviceType?: string; moduleType?: ModuleTypeValue; allowCut?: boolean;
   labourHoursOverride?: string; sharedController?: boolean;
 }
 
@@ -2006,12 +2024,12 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   );
   // New-flow screen requirements (feedback 01/12) — filters for the screen finder.
   // #46 / #22 / #50 — the requirements are saved on the screen, so a re-edit restores them.
-  const [serviceType, setServiceType] = useState<'either' | 'front' | 'rear'>(
-    (['front', 'rear'].includes(editScreen?.serviceType ?? '') ? editScreen!.serviceType : 'either') as 'either' | 'front' | 'rear',
-  ); // #46
-  const [moduleType, setModuleType] = useState<'any' | 'smd' | 'gob' | 'cob'>(
-    (['smd', 'gob', 'cob'].includes(editScreen?.moduleType ?? '') ? editScreen!.moduleType : 'any') as 'any' | 'smd' | 'gob' | 'cob',
-  ); // #22, #34
+  // #46 / #72 — any service type from the admin list ("Hanging front"…); its wording sets front / rear.
+  const [serviceType, setServiceType] = useState<string>(editScreen?.serviceType || 'either');
+  const [moduleType, setModuleType] = useState<ModuleTypeValue>(
+    (MODULE_TYPES.includes(editScreen?.moduleType as ModuleTypeValue) ? editScreen!.moduleType : 'any') as ModuleTypeValue,
+  ); // #22, #34, #72
+  const optionLists = useOptionLists(); // #71
   const [allowCut, setAllowCut] = useState(editScreen?.allowCutCabinets ?? true); // #26, #50
   const [wallSubstrate, setWallSubstrate] = useState(editScreen?.wallSubstrate ?? '');
   const [controllerLocation, setControllerLocation] = useState(editScreen?.controllerLocation ?? '');
@@ -2844,14 +2862,14 @@ function LedAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
           {/* Feedback #46 — front / rear service is critical to choosing the right screen. */}
           <div>
             <label title="Front service: modules come out from the front (flush to wall). Rear: needs access behind">Service type</label>
-            <SearchSelect value={serviceType} onChange={(v) => setServiceType(v as 'either' | 'front' | 'rear')}
-              options={[{ value: 'either', label: 'Either' }, { value: 'front', label: 'Front' }, { value: 'rear', label: 'Rear' }]} />
+            <SearchSelect value={serviceType} onChange={(v) => setServiceType(v || 'either')}
+              options={optionsFor(optionLists, 'service_type', SERVICE_TYPE_FALLBACK, serviceType)} />
           </div>
           {/* Feedback #22 / #34 — module type is chosen by hand (GOB is no longer suggested automatically). */}
           <div>
             <label title="SMD is the standard LED. GOB adds a protective glue layer (built in, or added to an SMD panel). COB is the most robust">Module type</label>
-            <SearchSelect value={moduleType} onChange={(v) => setModuleType(v as 'any' | 'smd' | 'gob' | 'cob')}
-              options={[{ value: 'any', label: 'Any' }, { value: 'smd', label: 'Standard (SMD)' }, { value: 'gob', label: 'GOB' }, { value: 'cob', label: 'COB' }]} />
+            <SearchSelect value={moduleType} onChange={(v) => setModuleType((MODULE_TYPES.includes(v as ModuleTypeValue) ? v : 'any') as ModuleTypeValue)}
+              options={moduleTypeOptions(optionLists)} />
           </div>
           {/* Feedback #26 / #50 — can the screen include cut cabinets? */}
           <div>
@@ -4029,6 +4047,7 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
   const [brightnessNits, setBrightnessNits] = useState(editScreen?.brightnessNits != null ? String(editScreen.brightnessNits) : '');
   const [dutyCycle, setDutyCycle] = useState(editScreen?.dutyCycle ?? '');
   const [preferredBrand, setPreferredBrand] = useState(editScreen?.preferredBrand ?? '');
+  const optionLists = useOptionLists(); // #71
   const [screenName, setScreenName] = useState(editScreen?.screenName ?? '');
   // Pre-fill line items from the screen's stored items (V4 edit). Manual = no displayId.
   const [lines, setLines] = useState<LcdLine[]>(
@@ -4485,11 +4504,7 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
               onChange={(v) => setDutyCycle(v)}
               allowEmpty
               placeholder="—"
-              options={[
-                { value: 'Business hours (16/7)', label: 'Business hours (16/7)' },
-                { value: '24/7', label: '24/7' },
-                { value: 'Always on (24/7)', label: 'Always on (24/7)' },
-              ]}
+              options={optionsFor(optionLists, 'run_time', RUN_TIME_FALLBACK, dutyCycle)}
             />
           </div>
           <div>
@@ -4499,13 +4514,7 @@ function LcdAddForm({ quote, onChange, editScreen, onCancelEdit, onDirtyChange }
               onChange={(v) => setPreferredBrand(v)}
               allowEmpty
               placeholder="— Any brand"
-              options={[
-                { value: 'Samsung', label: 'Samsung' },
-                { value: 'Philips', label: 'Philips' },
-                { value: 'Hisense', label: 'Hisense' },
-                { value: 'LG', label: 'LG' },
-                { value: 'Other', label: 'Other' },
-              ]}
+              options={optionsFor(optionLists, 'lcd_brand', LCD_BRAND_FALLBACK, preferredBrand)}
             />
           </div>
           <div>
@@ -5603,6 +5612,17 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
         </p>
       </div>
 
+      {/* Feedback #72 — Fast Entry: a few fields → short list → add, then finish the screen below. */}
+      {canWrite && !editing && (
+        <FastEntry
+          quoteId={quote.id}
+          onAdded={async (type, id) => {
+            await onChange();
+            editGuarded(type, id);
+          }}
+        />
+      )}
+
       {canWrite && screenType === 'LED' && (
         <LedAddForm
           key={`${editLed ? `edit-${editLed.id}` : 'add'}-${formKey}`}
@@ -5653,6 +5673,10 @@ function SelectScreensStep({ quote, onChange }: { quote: Quote; onChange: () => 
                     s.ledProduct?.pixelPitchH != null ? `${Number(s.ledProduct.pixelPitchH)}mm pitch` : '',
                     s.ledProduct?.brightnessNits ? `${s.ledProduct.brightnessNits.toLocaleString()} nits` : '',
                     builtRatioLabel(s.resolutionWpx, s.resolutionHpx) ?? s.aspectRatio?.ratioLabel ?? '',
+                    // #64 — service type (Front / Rear / Hanging front …); "Either" says nothing, so it is left out.
+                    s.serviceType && s.serviceType.toLowerCase() !== 'either'
+                      ? `${s.serviceType.charAt(0).toUpperCase()}${s.serviceType.slice(1)} service`
+                      : '',
                     s.resolutionWpx && s.resolutionHpx ? `${s.resolutionWpx}×${s.resolutionHpx}px` : '',
                   ].filter(Boolean).join(' · ')}
                 </span>

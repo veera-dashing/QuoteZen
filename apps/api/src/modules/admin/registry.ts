@@ -150,6 +150,23 @@ export const TABLES: TableDef[] = [
     listFields: ['locationId', 'manufacturerId', 'ratePerScreenAud', 'note', 'deprecated'],
   },
 
+  // ── Drop-down lists (#71) ──
+  {
+    // Every choice offered by the wizard's drop-downs. `value` is what is saved / filtered on; for
+    // service type the wording decides front / rear ("Hanging front" → front), and module type values
+    // must stay any / smd / gob / cob / transparent (only their labels and order are free).
+    resource: 'option-lists', model: 'optionList', label: 'Drop-down lists', group: 'General',
+    titleField: 'label', searchFields: ['listKey', 'value', 'label'],
+    fields: [
+      f('listKey', 'enum', true, [
+        'account_exec', 'service_type', 'module_type', 'media_player_supply', 'airside_landside',
+        'run_time', 'lcd_brand', 'led_brightness', 'lcd_brightness',
+      ]),
+      f('value', 'string', true), f('label', 'string', true), f('sortOrder', 'int'), DEPRECATED,
+    ],
+    listFields: ['listKey', 'label', 'value', 'sortOrder', 'deprecated'],
+  },
+
   // ── LED ──
   {
     resource: 'manufacturers', model: 'manufacturer', label: 'Manufacturers', group: 'LED',

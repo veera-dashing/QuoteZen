@@ -13,8 +13,14 @@ export const delegate = (def: TableDef): any => (prisma as Record<string, any>)[
 const hasDeprecated = (def: TableDef): boolean => def.fields.some((field) => field.name === 'deprecated');
 
 /** Prisma foreign-key constraint violation — the row is referenced (e.g. by a saved quote). */
-const isForeignKeyError = (err: unknown): boolean =>
-  typeof err === 'object' && err !== null && (err as { code?: string }).code === 'P2003';
+// A delete blocked by a reference from a saved quote. Prisma reports a NO ACTION foreign key as P2003,
+// but an ON DELETE RESTRICT one (the quote→catalogue links) surfaces as a raw Postgres 23001 error.
+const isForeignKeyError = (err: unknown): boolean => {
+  if (typeof err !== 'object' || err === null) return false;
+  if ((err as { code?: string }).code === 'P2003') return true;
+  const msg = String((err as { message?: unknown }).message ?? '');
+  return /code: "23(001|503)"|violates (RESTRICT setting of )?foreign key constraint/i.test(msg);
+};
 
 /**
  * LED products: fill `manufacturerId` from the `vendor` name (case-insensitive) when it isn't given.
