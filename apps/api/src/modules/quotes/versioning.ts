@@ -131,7 +131,6 @@ export const captureRuleSet = async (
     anomalyRows,
     manufacturers,
     leadTimeBufferDays,
-    audUsdRate,
     humanInTheLoop,
   ] = await Promise.all([
     loadPricingConfig(),
@@ -144,10 +143,11 @@ export const captureRuleSet = async (
     prisma.anomalyRule.findMany({ orderBy: { key: 'asc' } }),
     prisma.manufacturer.findMany({ orderBy: [{ priority: 'asc' }, { name: 'asc' }] }),
     settingNum('lead_time_buffer_days'),
-    settingNum('aud_usd_rate'),
     settingNum('human_in_the_loop'),
   ]);
 
+  // The USD budget rate pricing actually used (exchange_rates), not the old `aud_usd_rate` setting.
+  const audUsdRate: number | null = config.rates.USD ?? null;
   const discount = resolveDiscount(quote, defaultDiscountPct);
 
   const tier = quote.client?.clientTier ?? null;

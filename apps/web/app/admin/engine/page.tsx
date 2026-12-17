@@ -38,9 +38,9 @@ const BUMPERS: Array<{ key: string; title: string; sub: string; fmt: BumperFmt; 
   {
     key: 'aud_usd_rate',
     title: 'AUD:USD assumption',
-    sub: 'Auto-fed from RBA daily.',
+    sub: 'Reference only: not used in pricing.',
     fmt: 'rate',
-    note: 'Live USD→AUD conversion uses the Currencies exchange rate; this is the assumption of record.',
+    note: 'Quote prices use the USD budget rate in Reference data → Exchange rates. Change it there.',
   },
   { key: 'human_in_the_loop', title: 'Human-in-the-loop', sub: 'AI never emails client directly.', fmt: 'toggle' },
 ];
