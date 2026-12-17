@@ -92,6 +92,18 @@ export const TABLES: TableDef[] = [
     listFields: ['code', 'name'],
   },
   {
+    // The budget rate here is what pricing uses to convert foreign costs to AUD (1 AUD = rate units).
+    resource: 'exchange-rates', model: 'exchangeRate', label: 'Exchange rates', group: 'Pricing & Currency',
+    titleField: 'pairLabel', searchFields: ['pairLabel'], importKey: 'pairLabel',
+    fields: [
+      f('pairLabel', 'string', true),
+      f('currencyId', 'int', true),
+      { ...fRange('budgetRate', 'Budget rate (used in pricing)', { min: 0.000001 }), required: true },
+      fRange('liveRate', 'Live rate (reference only)', { min: 0 }),
+    ],
+    listFields: ['pairLabel', 'budgetRate', 'liveRate'],
+  },
+  {
     resource: 'settings', model: 'setting', label: 'Settings (markups/margins)', group: 'Pricing & Currency',
     titleField: 'label', searchFields: ['key', 'label'],
     fields: [f('key', 'string', true), f('label', 'string', true), f('value', 'decimal'), f('valueText', 'string'), f('unit')],
